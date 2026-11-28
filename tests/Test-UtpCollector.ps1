@@ -112,8 +112,13 @@ while($null -ne ($line=[Console]::ReadLine())) {
     @{source='claude-code-control';available=$true;lastError='';lastCheckedAt=(Get-Date).ToString('o');items=@(@{key='five_hour';label='5h';remainingPercent=0.4;resetsAt=(Get-Date).AddHours(1).ToString('o')},@{key='seven_day';label='weekly';remainingPercent=72;resetsAt=(Get-Date).AddDays(1).ToString('o')})}|ConvertTo-Json -Depth 6|Set-Content $script:ClaudeControlUsagePath
     $claude=Get-ClaudeUsageSnapshot
     Check ($claude.source -eq 'claude-code-control' -and $claude.fiveHourRemainingPercent -eq 0.4 -and $claude.sevenDayRemainingPercent -eq 72) 'Selected CLI source must feed the existing Claude display without losing precision'
-    $grouped=@(Get-AntigravityDisplayItems ([pscustomobject]@{items=@([pscustomobject]@{key='gemini-5h';family='Gemini';remainingPercent=90},[pscustomobject]@{key='gemini-weekly';family='Gemini';remainingPercent=40})}))
-    Check ($grouped.Count -eq 1 -and $grouped[0].key -eq 'gemini-weekly') 'Compact Antigravity view must select the most restrictive window without discarding raw buckets'
+    $grouped=@(Get-AntigravityDisplayItems ([pscustomobject]@{items=@([pscustomobject]@{key='gemini-weekly';family='Gemini';remainingPercent=40},[pscustomobject]@{key='gemini-5h';family='Gemini';remainingPercent=90})}))
+    Check ($grouped.Count -eq 2 -and $grouped[0].key -eq 'gemini-5h' -and $grouped[1].key -eq 'gemini-weekly') 'The Antigravity view must keep both windows of a group, 5-hour first'
+    # An unused Antigravity window has no reset time; reading it back must keep its 100%.
+    $script:AntigravityUsagePath=Join-Path $root 'antigravity-usage.json'
+    @{source='antigravity-cli';available=$true;lastCheckedAt=(Get-Date).ToString('o');items=@(@{key='3p-5h';family='Other';label='Other 5h';remainingPercent=100.0;resetsAt=''},@{key='gemini-5h';family='Gemini';label='Gemini 5h';remainingPercent=40;resetsAt=(Get-Date).AddMinutes(-1).ToString('o')})}|ConvertTo-Json -Depth 6|Set-Content $script:AntigravityUsagePath
+    $antigravity=Get-AntigravityUsageSnapshot
+    Check ($antigravity.items[0].remainingPercent -eq 100 -and $null -eq $antigravity.items[1].remainingPercent) 'An unused Antigravity window must keep its 100%; an expired one must not'
     Write-Output 'Collector, precision, pause and watcher tests OK'
 } finally {
     if($null -ne $process){Stop-OwnedRefreshProcess $process}

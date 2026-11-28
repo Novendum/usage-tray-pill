@@ -165,6 +165,8 @@ function ConvertFrom-UtpAntigravityUsageJson {
         if ($property.Name -match 'tokens$' -and $null -ne $property.Value -and $property.Value -ne 0) { throw 'unexpected_model_activity' }
     }
     $now = [DateTimeOffset]::UtcNow
+    # A window nobody has used yet: Antigravity reports it as full, with the Unix epoch as its reset time.
+    $notStarted = [DateTimeOffset]::FromUnixTimeSeconds(0)
     $items = @()
     $keys = @{}
     foreach ($group in @($payload.command.data.groups)) {
@@ -181,10 +183,13 @@ function ConvertFrom-UtpAntigravityUsageJson {
             if ([string]$bucket.reset_time -notmatch '(Z|[+-]\d\d:\d\d)$' -or
                 -not [DateTimeOffset]::TryParse([string]$bucket.reset_time,[System.Globalization.CultureInfo]::InvariantCulture,[System.Globalization.DateTimeStyles]::None,[ref]$reset)) { throw 'invalid_reset' }
             $family = if ($key -match '^gemini-') { 'Gemini' } elseif ($key -match '^3p-') { 'Other' } else { $key }
+            # Only exactly full with the epoch counts as unused; any other past reset stays unknown until the next read.
+            $unused = $null -ne $fraction -and [double]$fraction -eq 1 -and $reset -eq $notStarted
             $items += [pscustomobject]@{
                 key = $key; family = $family; label = "$family $($bucket.window)"
-                remainingPercent = $(if ($null -ne $fraction -and $reset -gt $now) { [double]$fraction * 100.0 } else { $null })
-                resetsAt = $reset.ToUniversalTime().ToString('o')
+                remainingPercent = $(if ($unused) { 100.0 } elseif ($null -ne $fraction -and $reset -gt $now) { [double]$fraction * 100.0 } else { $null })
+                # An unused window has no reset to wait for: it starts with the first request.
+                resetsAt = $(if ($unused) { '' } else { $reset.ToUniversalTime().ToString('o') })
             }
         }
     }

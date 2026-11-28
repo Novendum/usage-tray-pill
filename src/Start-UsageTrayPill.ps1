@@ -146,7 +146,7 @@ if (-not ($RefreshLiveOnce -or $RefreshAntigravityOnce -or $RefreshOpenCodeGoOnc
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
 $script:AppName = "Usage Tray Pill"
-$script:AppVersion = "0.1.0-rc.17"
+$script:AppVersion = "0.1.0-rc.18"
 $script:DataDir = Join-Path $env:APPDATA "UsageTrayPill"
 $script:DataPath = Join-Path $script:DataDir "data.json"
 $script:CodexUsagePath = Join-Path $script:DataDir "codex-usage.json"
@@ -342,13 +342,17 @@ function Get-BadgeLabelWidth {
 function Get-BadgeContentWidth {
     param([object[]]$Items)
 
-    $visibleItems = @($Items)
+    # The single pill shows at most three limits, and a model group's name once.
+    $allItems = @($Items)
+    $visibleItems = @(if ($allItems.Count -gt 3) { $allItems[0..2] } else { $allItems })
     $width = 0
+    $previousFamily = ''
     for ($index = 0; $index -lt $visibleItems.Count; $index++) {
         if ($index -gt 0) {
             $width += $script:BadgeItemGap
         }
-        $width += (Get-BadgeLabelWidth -Text ([string]$visibleItems[$index].Label))
+        $width += (Get-BadgeLabelWidth -Text (Get-BadgeFamilyLabel -Item $visibleItems[$index] -PreviousFamily $previousFamily))
+        $previousFamily = [string]$visibleItems[$index].Family
         $width += $script:BadgeLabelValueGap + $script:BadgeValueWidth
     }
     return $width
@@ -2032,10 +2036,11 @@ function Get-TaskbarBadgeProviderData {
         $usage = Get-AntigravityUsageSnapshot
         $items = @()
         if ($null -ne $usage -and [bool]$usage.available) {
-            foreach ($item in @(Get-AntigravityDisplayItems $usage) | Select-Object -First 3 -Wait) {
+            foreach ($item in @(Get-AntigravityDisplayItems $usage)) {
                 $remaining = $item.remainingPercent
                 $items += [pscustomobject]@{
                     Label = [string]$item.label
+                    Family = [string]$item.family
                     ResetsAt = $(if ($null -ne $remaining) { [string]$item.resetsAt } else { "" })
                     Text =$(if ($null -ne $remaining) { (Format-RemainingPercent $remaining) } else { "--" })
                     Color = $(if ($null -ne $remaining -and -not [bool]$usage.stale) { Get-PercentColor -Percent $remaining } else { $neutralColor })
@@ -2157,13 +2162,32 @@ function Get-TaskbarBadgeProviderData {
     }
 }
 
+function Test-AntigravityWindowUnused {
+    # 100% left and no reset: nobody has used this window yet.
+    param($Item)
+    return $null -ne $Item.remainingPercent -and [double]$Item.remainingPercent -ge 100 -and [string]::IsNullOrWhiteSpace([string]$Item.resetsAt)
+}
+
 function Get-AntigravityDisplayItems {
+    # Every window per model group, 5-hour before weekly: "Gemini 5h 75% wk 36%". A group nobody has used yet
+    # stays out of the pill, except the first one, so a fresh week still shows Gemini at 100%.
     param($Usage)
-    foreach($group in @($Usage.items | Group-Object {if($_.family){$_.family}else{$_.key}})) {
-        $known=@($group.Group | Where-Object {$null -ne $_.remainingPercent} | Sort-Object remainingPercent)
-        if($known.Count -eq $group.Count -or ($known.Count -gt 0 -and $known[0].remainingPercent -eq 0)){$known|Select-Object -First 1 -Wait}
-        else{$group.Group|Where-Object {$null -eq $_.remainingPercent}|Select-Object -First 1 -Wait}
+    $first = $true
+    foreach ($group in @($Usage.items | Group-Object { if ($_.family) { $_.family } else { $_.key } })) {
+        $windows = @($group.Group | Sort-Object { $name = if ($_.label) { [string]$_.label } else { [string]$_.key }; if ($name -match '5h$') { 0 } elseif ($name -match 'weekly$') { 1 } else { 2 } })
+        $unused = @($windows | Where-Object { Test-AntigravityWindowUnused $_ }).Count -eq $windows.Count
+        if ($first -or -not $unused) { $windows }
+        $first = $false
     }
+}
+
+function Get-BadgeFamilyLabel {
+    # A model group is named once: "Gemini 5h 75% wk 36%" instead of repeating "Gemini".
+    param($Item, [string]$PreviousFamily)
+    $label = [string]$Item.Label
+    $family = [string]$Item.Family
+    if ($family -and $family -eq $PreviousFamily -and $label.StartsWith("$family ")) { return $label.Substring($family.Length + 1) }
+    return $label
 }
 
 function Get-BadgeCompactLabel {
@@ -2230,11 +2254,14 @@ function Get-TaskbarBadgeSegment {
     }
     $countdownEnabled = $null -ne $script:State -and [bool]$script:State.settings.taskbarBadgeResetCountdown
     $longCountdown = $countdownEnabled -and [bool]$script:State.settings.taskbarBadgeResetCountdownWeekly
+    $previousFamily = ''
     $items = @(foreach ($item in (@($windows) + @($marks))) {
         # Only short windows count down; a cached, unknown or unused value never gets a countdown.
         # An unused window (100% left) has not started yet: providers move its reset along with every refresh.
         $countdown = if ($countdownEnabled -and ([string]$item.Label -match "5h$" -or ($longCountdown -and [string]$item.Label -match "(weekly|monthly|\d+d)$")) -and [string]$item.Text -notin @('--', '100%') -and -not [bool]$data.Cached) { Format-BadgeResetCountdown ([string]$item.ResetsAt) } else { '' }
-        [pscustomobject]@{ Label = (Get-BadgeCompactLabel ([string]$item.Label)); Text = [string]$item.Text; Color = $item.Color; Countdown = $countdown }
+        $label = Get-BadgeFamilyLabel -Item $item -PreviousFamily $previousFamily
+        $previousFamily = [string]$item.Family
+        [pscustomobject]@{ Label = (Get-BadgeCompactLabel $label); Text = [string]$item.Text; Color = $item.Color; Countdown = $countdown }
     })
     return [pscustomobject]@{ Source = $Source; Items = $items; Cached = [bool]$data.Cached; Attention = (Get-ProviderAttention -Source $Source) }
 }
@@ -2345,11 +2372,14 @@ function Get-TaskbarBadgeSingleLayout {
     $parts = @()
     $x = [double]$script:BadgeTextLeft
     $items = @($Data.Items)
+    $previousFamily = ''
     for ($index = 0; $index -lt [Math]::Min(3, $items.Count); $index++) {
         $item = $items[$index]
+        $label = Get-BadgeFamilyLabel -Item $item -PreviousFamily $previousFamily
+        $previousFamily = [string]$item.Family
         if ($index -gt 0) { $x += $script:BadgeItemGap }
-        $labelWidth = Get-BadgeLabelWidth -Text ([string]$item.Label)
-        $parts += [pscustomobject]@{ Kind = 'label'; Text = [string]$item.Label; X = $x; Width = $labelWidth; Color = $null }
+        $labelWidth = Get-BadgeLabelWidth -Text $label
+        $parts += [pscustomobject]@{ Kind = 'label'; Text = $label; X = $x; Width = $labelWidth; Color = $null }
         $x += $labelWidth + $script:BadgeLabelValueGap
         $parts += [pscustomobject]@{ Kind = 'value'; Text = [string]$item.Text; X = $x; Width = $script:BadgeValueWidth; Color = $item.Color }
         $x += $script:BadgeValueWidth
@@ -3433,21 +3463,24 @@ function Set-BadgeRowContent {
     $x = 0
     $labelValueGap = ConvertTo-BadgePixels $script:BadgeLabelValueGap
     $itemGap = ConvertTo-BadgePixels $script:BadgeItemGap
+    $previousFamily = ''
     for ($index = 0; $index -lt 3; $index++) {
         $labelControl = $controls[$index * 2]
         $valueControl = $controls[($index * 2) + 1]
         if ($index -lt $items.Count) {
             $item = $items[$index]
+            $label = Get-BadgeFamilyLabel -Item $item -PreviousFamily $previousFamily
+            $previousFamily = [string]$item.Family
             if ($index -gt 0) {
                 $x += $itemGap
             }
-            $labelWidth = Get-BadgeLabelWidth -Text ([string]$item.Label)
+            $labelWidth = Get-BadgeLabelWidth -Text $label
             $labelControl.Location = New-Object System.Drawing.Point $x, 0
             $labelControl.Width = ConvertTo-BadgePixels $labelWidth
             $labelControl.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
             $labelControl.BackColor = Get-TaskbarBadgeColor
             $labelControl.ForeColor = if ($script:BadgeTheme -eq 'Dark') { [System.Drawing.Color]::FromArgb(224,226,233) } else { [System.Drawing.Color]::FromArgb(52,56,64) }
-            $labelControl.Text = $item.Label
+            $labelControl.Text = $label
             $x = $labelControl.Right + $labelValueGap
             $valueControl.Location = New-Object System.Drawing.Point $x, 0
             $valueControl.Width = ConvertTo-BadgePixels $script:BadgeValueWidth
@@ -4543,10 +4576,12 @@ function Get-UsageNotificationObservations {
 
 function Get-UsageWindowTitle {
     param([string]$Label)
+    # A model group keeps its name, such as "Gemini 5-hour limit" for Antigravity.
+    $group = if ($Label -match '^(.+) (5h|weekly|monthly)$') { $Matches[1] + ' ' } else { '' }
     switch -Regex ($Label) {
-        '5h$' { return '5-hour limit' }
-        'weekly$' { return 'weekly limit' }
-        'monthly$' { return 'monthly limit' }
+        '5h$' { return "${group}5-hour limit" }
+        'weekly$' { return "${group}weekly limit" }
+        'monthly$' { return "${group}monthly limit" }
         default { return "$Label limit" }
     }
 }
@@ -5944,6 +5979,8 @@ function Get-QuickViewWindowName {
         '^5h$' { return '5-hour' }
         '^weekly$' { return 'Weekly' }
         '^monthly$' { return 'Monthly' }
+        # A model group's window, such as Antigravity's "Gemini 5h".
+        '^(.+) 5h$' { return "$($Matches[1]) 5-hour" }
         default { return $Label }
     }
 }
@@ -5951,7 +5988,8 @@ function Get-QuickViewWindowName {
 function Get-QuickViewModel {
     $names = @{codex='ChatGPT / Codex';claude='Claude';antigravity='Antigravity';opencodego='OpenCode Go';qwen='Qwen Token Plan'}
     foreach ($source in @(Get-TaskbarBadgeSources)) {
-        # The quick view lists every window, also the ones the user took out of the pill.
+        # The quick view lists every window, also the ones the user took out of the pill; only an Antigravity
+        # model group nobody has used yet stays out, as in the pill. The overview still lists it.
         $data = Get-TaskbarBadgeData -Source $source -AllWindows
         $items = @($data.Items | Where-Object { $_.Label -ne 'cache' })
         if ($source -eq 'codex') {
@@ -6348,7 +6386,8 @@ function New-PillPreferencesPage {
         $name.AutoEllipsis = $true
         $name.Visible = $false
         $Page.Controls.Add($name)
-        $checks = @(for ($index = 0; $index -lt 3; $index++) {
+        # Four: Antigravity reports a 5-hour and a weekly limit per model group.
+        $checks = @(for ($index = 0; $index -lt 4; $index++) {
             $check = New-Object System.Windows.Forms.CheckBox
             $check.Size = New-Object System.Drawing.Size 132,24
             $check.AutoEllipsis = $true
@@ -7909,7 +7948,8 @@ function Invoke-SelfTest {
 
     $normalizedAntigravityUsage = [pscustomobject]@{
         source='antigravity-cli';lastCheckedAt=Format-DateForStorage (Get-Date);available=$true;lastError=''
-        items=@([pscustomobject]@{key='fixture-a';label='Gemini';remainingPercent=91;resetsAt=''},[pscustomobject]@{key='fixture-b';label='Other';remainingPercent=100;resetsAt=''})
+        # Gemini in use with both windows; the other group unused (100%, no reset) stays out of the pill.
+        items=@([pscustomobject]@{key='gemini-weekly';family='Gemini';label='Gemini weekly';remainingPercent=64;resetsAt=(Get-Date).AddDays(3).ToString('o')},[pscustomobject]@{key='gemini-5h';family='Gemini';label='Gemini 5h';remainingPercent=91;resetsAt=(Get-Date).AddHours(2).ToString('o')},[pscustomobject]@{key='3p-weekly';family='Other';label='Other weekly';remainingPercent=100;resetsAt=''})
     }
 
     $oldSelfTestState = $script:State
@@ -8077,9 +8117,9 @@ function Invoke-SelfTest {
             $script:AntigravityUsagePath = $tempAntigravityUsagePath
             $normalizedAntigravityUsage | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $tempAntigravityUsagePath -Encoding UTF8
             $antigravityBadgeData = Get-TaskbarBadgeData -Source 'antigravity'
-            Assert-SelfTest (@($antigravityBadgeData.Items).Count -eq 2) "the Antigravity badge must show the two current quota groups"
+            Assert-SelfTest (@($antigravityBadgeData.Items).Count -eq 2) "the Antigravity badge must show both Gemini limits and leave the unused group out"
             Assert-SelfTest ($antigravityBadgeData.Width -gt $weeklyBadgeData.Width) "the Antigravity badge must expand dynamically"
-            Assert-SelfTest (($antigravityBadgeData.Items.Text -join ',') -eq '91%,100%') "the Antigravity badge must show current percentages"
+            Assert-SelfTest (($antigravityBadgeData.Items.Text -join ',') -eq '91%,64%') "the Antigravity badge must show current percentages, 5-hour first"
         }
         finally {
             $script:AntigravityUsagePath = $oldAntigravityUsagePath
