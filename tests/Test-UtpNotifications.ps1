@@ -150,6 +150,11 @@ try {
     Check (@(Get-Events 5 '' -Low $false -Reset $false).Count -eq 0 -and $notificationState['claude|5h'].low) 'Disabled warnings still track state so enabling them later stays quiet'
     Check (@(Get-Events 24 $firstReset -Threshold 25 -Key 'codex|weekly' -Label 'weekly')[0].Title -eq 'Claude weekly limit') 'Weekly windows must be named in the title'
     Check ((Get-UsageWindowTitle 'monthly') -eq 'monthly limit' -and (Get-UsageWindowTitle 'Flash') -eq 'Flash limit') 'Window names must read naturally'
+    # An Antigravity window that goes back to unused (100%, no reset time) and later starts again.
+    Check (@(Get-Events 30 $firstReset -Key 'antigravity|Gemini 5h' -Label 'Gemini 5h').Count -eq 0) 'A first Gemini reading must stay quiet'
+    $events = @(Get-Events 100 '' -Key 'antigravity|Gemini 5h' -Label 'Gemini 5h')
+    Check ($events.Count -eq 1 -and $events[0].Kind -eq 'reset' -and $events[0].Title -eq 'Claude Gemini 5-hour limit reset') 'A used window that becomes unused again must report the reset with its group name'
+    Check (@(Get-Events 95 $nextReset -Key 'antigravity|Gemini 5h' -Label 'Gemini 5h').Count -eq 0) 'Starting to use an unused window is no reset'
 
     # Observations: fresh known values only; cached, unknown and cache markers never notify.
     $script:State = New-TestState

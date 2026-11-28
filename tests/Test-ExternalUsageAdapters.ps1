@@ -38,6 +38,14 @@ Assert-ExternalRejected { ConvertFrom-UtpAntigravityUsageJson -Json '[]' } 'A JS
 Assert-ExternalRejected { ConvertFrom-UtpAntigravityUsageJson -Json ('x' * 1048577) } 'Oversized responses must be rejected before parsing.'
 $expired = ConvertFrom-UtpAntigravityUsageJson -Json ($fixture.Replace('2099-01-01T10:00:00Z','2000-01-01T10:00:00Z'))
 Assert-ExternalTest ($null -eq $expired.items[0].remainingPercent) 'Expired quota must not be displayed as current.'
+# Antigravity reports a window nobody has used yet as full, with the Unix epoch as its reset time (observed shape).
+$unusedFixture = $fixture.Replace('{"id":"3p-weekly","window":"weekly","remaining_fraction":null,"reset_time":"2099-01-07T10:00:00Z"}', '{"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},{"id":"3p-5h","window":"5h","remaining_fraction":0.5,"reset_time":"1970-01-01T00:00:00Z"},{"id":"3p-old","window":"5h","remaining_fraction":1,"reset_time":"2000-01-01T10:00:00Z"}')
+$unused = ConvertFrom-UtpAntigravityUsageJson -Json $unusedFixture
+$byKey = @{}
+foreach ($item in @($unused.items)) { $byKey[$item.key] = $item }
+Assert-ExternalTest ($byKey['3p-weekly'].remainingPercent -eq 100 -and $byKey['3p-weekly'].resetsAt -eq '') 'A window nobody has used yet must show as full, without a reset time.'
+Assert-ExternalTest ($null -eq $byKey['3p-5h'].remainingPercent) 'An epoch reset with used quota must stay unknown.'
+Assert-ExternalTest ($null -eq $byKey['3p-old'].remainingPercent) 'A full window with a real past reset must stay unknown until the next read.'
 
 $originalResolver = ${function:Resolve-UtpAntigravityCli}
 try {

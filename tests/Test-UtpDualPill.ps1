@@ -319,4 +319,36 @@ try {
     Check (-not $script:BadgeForm.Visible) 'Rendering tests must never show a desktop pill'
 } finally { Dispose-TaskbarBadge }
 Check ($script:BadgeDualLogoCache.Count -eq 0) 'Disposing the pill must release cached provider artwork'
-Write-Output 'Two-provider pill tests OK'
+
+# Antigravity: both limits of each model group, the group named once; a group nobody used yet stays out.
+function Get-AntigravityUsageSnapshot { return $script:TestAntigravity }
+function New-AntigravityTestUsage { param([object[]]$Items) [pscustomobject]@{ source = 'antigravity-cli'; available = $true; stale = $false; errorCode = ''; lastError = ''; lastCheckedAt = (Get-Date).ToString('o'); items = @($Items) } }
+function Get-SegmentText { param($Segment) (@($Segment.Items | ForEach-Object { "$($_.Label) $($_.Text)" }) -join ', ') }
+$soon = [DateTimeOffset]::Now.AddMinutes(222).ToString('o')
+$later = [DateTimeOffset]::Now.AddDays(4).ToString('o')
+$script:TestAntigravity = New-AntigravityTestUsage @(
+    [pscustomobject]@{ key = 'gemini-weekly'; family = 'Gemini'; label = 'Gemini weekly'; remainingPercent = 36.0; resetsAt = $later },
+    [pscustomobject]@{ key = 'gemini-5h'; family = 'Gemini'; label = 'Gemini 5h'; remainingPercent = 75.0; resetsAt = $soon },
+    [pscustomobject]@{ key = '3p-weekly'; family = 'Other'; label = 'Other weekly'; remainingPercent = 100.0; resetsAt = '' },
+    [pscustomobject]@{ key = '3p-5h'; family = 'Other'; label = 'Other 5h'; remainingPercent = 100.0; resetsAt = '' })
+$script:State = New-TestState
+$script:State.settings.taskbarBadgeResetCountdown = $true
+$segment = Get-TaskbarBadgeSegment -Source antigravity -Detail all
+Check ((Get-SegmentText $segment) -eq 'Gemini 5h 75%, wk 36%') "Antigravity must show Gemini's 5-hour and weekly limit, named once, without the unused group: $(Get-SegmentText $segment)"
+Check ($segment.Items[0].Countdown -and -not $segment.Items[1].Countdown) 'The Gemini 5-hour limit must count down like other 5-hour limits'
+$script:TestAntigravity.items[2].remainingPercent = 80.0
+$script:TestAntigravity.items[2].resetsAt = $later
+Check ((Get-SegmentText (Get-TaskbarBadgeSegment -Source antigravity -Detail all)) -eq 'Gemini 5h 75%, wk 36%, Other 5h 100%, wk 80%') 'A group in use must appear, named once'
+Check ((Get-SegmentText (Get-TaskbarBadgeSegment -Source antigravity -Detail tightest)) -eq 'Gemini wk 36%') 'Tightest window only must keep the group name'
+$script:State.settings.taskbarBadgeHiddenWindows = @('antigravity|Gemini 5h')
+Check ((Get-SegmentText (Get-TaskbarBadgeSegment -Source antigravity -Detail all)) -eq 'Gemini wk 36%, Other 5h 100%, wk 80%') 'A hidden limit must not take the group name with it'
+$script:State.settings.taskbarBadgeHiddenWindows = @()
+$single = Get-TaskbarBadgeSingleLayout -Data (Get-TaskbarBadgeData -Source antigravity)
+Check ((@($single.Segments[0].Parts | Where-Object { $_.Kind -eq 'label' } | ForEach-Object { $_.Text }) -join ',') -eq 'Gemini 5h,weekly,Other 5h') 'The single pill must name a group once and keep three limits'
+$script:TestAntigravity = New-AntigravityTestUsage @(
+    [pscustomobject]@{ key = 'gemini-weekly'; family = 'Gemini'; label = 'Gemini weekly'; remainingPercent = 100.0; resetsAt = '' },
+    [pscustomobject]@{ key = 'gemini-5h'; family = 'Gemini'; label = 'Gemini 5h'; remainingPercent = 100.0; resetsAt = '' },
+    [pscustomobject]@{ key = '3p-weekly'; family = 'Other'; label = 'Other weekly'; remainingPercent = 100.0; resetsAt = '' })
+Check ((Get-SegmentText (Get-TaskbarBadgeSegment -Source antigravity -Detail all)) -eq 'Gemini 5h 100%, wk 100%') 'A fresh week must still show Gemini'
+Check ((Get-QuickViewWindowName 'Gemini 5h') -eq 'Gemini 5-hour' -and (Get-QuickViewWindowName '5h') -eq '5-hour' -and (Get-UsageWindowTitle 'Gemini 5h') -eq 'Gemini 5-hour limit' -and (Get-UsageWindowTitle 'weekly') -eq 'weekly limit') 'A model group must keep its name in the quick view and alerts'
+Write-Output 'Two-provider pill tests OK (including Antigravity model groups)'

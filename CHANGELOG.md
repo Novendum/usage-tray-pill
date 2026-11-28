@@ -4,6 +4,16 @@ All notable changes to Usage Tray Pill will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project intends to use [Semantic Versioning](https://semver.org/spec/v2.0.0.html) after its first public release.
 
+## [0.1.0-rc.18] - 2026-11-28
+
+### Changed
+
+- **Antigravity shows the 5-hour limit too.** The pill now shows both limits of each Antigravity model group, with the group named once, for example `Gemini 5h 72% wk 35%`, and the 5-hour limit counts down like the others. Before, it showed only the tighter limit per group. A group you have not used yet, such as Claude and GPT models inside Antigravity, stays out of the pill and the quick view until you use it; the overview still lists it. **Tightest window only** and the **Pill** tab, which now has a check box for each of these limits, work as for the other providers. Alerts name the group, such as "Antigravity Gemini 5-hour limit".
+
+### Fixed
+
+- **No more `Other wk --` for unused Antigravity limits.** Antigravity reports a limit nobody has used yet as full, with 1970 as its reset time. UTP read that as expired and showed `--`. It now shows 100%, without a reset.
+
 ## [0.1.0-rc.17] - 2026-11-14
 
 ### Fixed
