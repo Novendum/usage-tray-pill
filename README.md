@@ -30,9 +30,9 @@ A small Windows utility for checking remaining **Codex, Claude, Antigravity, Ope
 - **A new icon and clear status.** UTP gets its own icon and taskbar group, and a red dot on any provider that needs a new key or sign-in.
 - **More countdowns.** Weekly and monthly limits can count down in days, next to the 5-hour clock.
 
-Coming from rc.7? It all arrives at once. From rc.8, **Check for updates** brings you the newest version in one click. rc.10 finds Claude Code in its new Claude Desktop folder, rc.11 shows the ChatGPT 5-hour limit for plans that have one, rc.12 lets you choose which limits the pill shows, rc.13 follows the account you use in Claude Desktop, rc.14 lets you sign in to Claude from a notification, rc.15 keeps a Claude sign-in per account and tidies the menu, rc.16 makes sure the pill never shows another Claude account's usage after a switch, rc.17 brings OpenCode Go back by itself after a subscription renewal, and rc.18 shows Antigravity's 5-hour limit next to the weekly one.
+Coming from rc.7? It all arrives at once. From rc.8, **Check for updates** brings you the newest version in one click. rc.10 finds Claude Code in its new Claude Desktop folder, rc.11 shows the ChatGPT 5-hour limit for plans that have one, rc.12 lets you choose which limits the pill shows, rc.13 follows the account you use in Claude Desktop, rc.14 lets you sign in to Claude from a notification, rc.15 keeps a Claude sign-in per account and tidies the menu, rc.16 makes sure the pill never shows another Claude account's usage after a switch, rc.17 brings OpenCode Go back by itself after a subscription renewal, rc.18 shows Antigravity's 5-hour limit next to the weekly one, and rc.19 adds Claude's Fable limit and an **Accounts** tab with all your Claude accounts.
 
-[Download v0.1.0-rc.18](https://github.com/Novendum/usage-tray-pill/releases/tag/v0.1.0-rc.18) · [Read the changes](CHANGELOG.md#010-rc18---2026-11-28)
+[Download v0.1.0-rc.19](https://github.com/Novendum/usage-tray-pill/releases/tag/v0.1.0-rc.19) · [Read the changes](CHANGELOG.md#010-rc19---2026-12-02)
 
 ## At home in your taskbar
 
@@ -78,7 +78,7 @@ No administrator rights are required. Keep `src/`, `scripts/` and `assets/` besi
 
 Follow the [provider setup guide](docs/PROVIDERS.md) for connection steps, migration notes and known limitations. A provider's absence does not require installing it just to try UTP.
 
-**Several Claude accounts?** With **Use Claude CLI quotas** on, the Claude side follows the account Claude Desktop uses, through a Claude CLI sign-in that UTP keeps per account. UTP compares account identifiers only, never credentials. Claude Desktop writes its account into the Claude CLI's shared settings, so once UTP keeps one sign-in, every account you use in Claude Desktop needs its own, the CLI's own account included. UTP asks once per account with **Sign in for this account** and never shows another account's usage instead. See [Claude setup](docs/PROVIDERS.md#claude).
+**Several Claude accounts?** With **Use Claude CLI quotas** on, the Claude side follows the account Claude Desktop uses, through a Claude CLI sign-in that UTP keeps per account. UTP compares account identifiers only, never credentials. Claude Desktop writes its account into the Claude CLI's shared settings, so once UTP keeps one sign-in, every account you use in Claude Desktop needs its own, the CLI's own account included. UTP asks once per account with **Sign in for this account** and never shows another account's usage instead. The overview's **Accounts** tab shows the limits of all those accounts at once, checked when you open it. See [Claude setup](docs/PROVIDERS.md#claude).
 
 <details>
 <summary><strong>Optional shortcuts and startup</strong></summary>

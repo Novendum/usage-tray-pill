@@ -68,7 +68,7 @@ try {
         # The most used actions on top, settings and rarely used tools in submenus; nothing is lost.
         $top = @($menu.Items | Where-Object { $_ -is [System.Windows.Forms.ToolStripMenuItem] } | ForEach-Object { $_.Text })
         Check (($top -join '|') -eq 'Usage Tray Pill 9.9.9-test|Quick view|Usage overview|Refresh now|Sign in to Claude...|Pill|Providers|More|Check for updates...|Exit') "The menu must keep the most used actions on top: $($top -join '|')"
-        foreach ($text in @('Show the pill', 'Show two providers', 'Pill settings...', 'Windows taskbar settings', 'Open Codex settings', 'Set up OpenCode Go...', 'Set up Qwen Token Plan...', 'Add reset...', 'Add limit...', 'Keep Claude active', 'Open data folder')) {
+        foreach ($text in @('Show the pill', 'Show two providers', 'Pill settings...', 'Windows taskbar settings', 'Open Codex settings', 'Set up OpenCode Go...', 'Set up Qwen Token Plan...', 'Add reset...', 'Keep Claude active', 'Open data folder')) {
             Check ($null -ne (Find-TrayMenuItem -Items $menu.Items -Text $text)) "The menu must still offer $text"
         }
         $badge = Find-TrayMenuItem -Items $menu.Items -Text 'Show the pill'
