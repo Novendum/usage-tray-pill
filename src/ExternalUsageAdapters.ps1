@@ -229,6 +229,40 @@ function Update-AntigravityCliUsage {
     return [bool]$snapshot.available
 }
 
+function Update-ClaudeAccountsUsage {
+    # Every Claude login UTP keeps, one after another, only on request (the Accounts tab). It runs in the Claude
+    # collector, so two Claude CLIs never use the same login at once. Answers are saved as they arrive; a temporary
+    # failure keeps the previous values, marked as such. Only identifiers and limits are written, no e-mail address.
+    param([string]$RequestToken)
+    $path = Join-Path $script:DataDir 'claude-accounts-usage.json'
+    $started = [DateTimeOffset]::UtcNow.ToString('o')
+    $previous = $null
+    try { if (Test-Path -LiteralPath $path) { $previous = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json } } catch { }
+    $folders = @(Get-ClaudeKeptAccounts)
+    $accounts = @($folders | ForEach-Object { ([IO.Path]::GetFileName($_)).ToLowerInvariant() })
+    $results = [ordered]@{}
+    foreach ($entry in @($previous.accounts)) {
+        $account = ([string]$entry.accountUuid).ToLowerInvariant()
+        if ($null -ne $entry -and $account -in $accounts) { $results[$account] = $entry }
+    }
+    $write = {
+        param([string]$Finished)
+        Write-OpenCodeGoJsonAtomically -Path $path -Value ([pscustomobject]@{ requestToken = $RequestToken; startedAt = $started; finishedAt = $Finished; accounts = @($results.Values) }) -MutexName 'UsageTrayPillClaudeAccountsWrite'
+    }
+    for ($index = 0; $index -lt $folders.Count; $index++) {
+        $account = $accounts[$index]
+        $usage = Get-UtpClaudeControlUsage -ConfigDirectory $folders[$index]
+        $old = $results[$account]
+        $entry = [pscustomobject]@{ accountUuid = $account; checkedAt = [DateTimeOffset]::UtcNow.ToString('o'); available = [bool]$usage.available; stale = $false; errorCode = [string]$usage.errorCode; items = @($usage.items) }
+        if (-not $usage.available -and $null -ne $old -and @($old.items).Count -gt 0 -and (Test-UtpClaudeTransientFailure ([string]$usage.errorCode))) {
+            $entry.items = @($old.items); $entry.checkedAt = [string]$old.checkedAt; $entry.stale = $true
+        }
+        $results[$account] = $entry
+        & $write $(if ($index -eq $folders.Count - 1) { [DateTimeOffset]::UtcNow.ToString('o') } else { '' })
+    }
+    if ($folders.Count -eq 0) { & $write ([DateTimeOffset]::UtcNow.ToString('o')) }
+}
+
 function Resolve-UtpClaudeUsageCli {
     $packages = Join-Path $env:LOCALAPPDATA 'Packages'
     $roots = @(Join-Path $env:APPDATA 'Claude\claude-code')
@@ -257,6 +291,34 @@ function Resolve-UtpClaudeUsageCli {
         if (Test-Path -LiteralPath $command.Source -PathType Leaf) { return [string]$command.Source }
     }
     return ''
+}
+
+function ConvertFrom-UtpClaudeModelLimits {
+    # Limits for one model, such as Fable's share of the weekly limit (rate_limits.limits[] with a model scope).
+    # A malformed entry is skipped, so the plan's own 5-hour and weekly limits always show.
+    param([object]$Limits, [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow)
+    $keys = @{}
+    foreach ($limit in @($Limits)) {
+        if ($null -eq $limit -or $limit -isnot [pscustomobject]) { continue }
+        $name = [string]$limit.scope.model.display_name
+        if ($name -notmatch '^[A-Za-z0-9][A-Za-z0-9 .-]{0,23}$') { continue }
+        $window = switch ([string]$limit.group) { 'weekly' { 'weekly' } 'session' { '5h' } default { '' } }
+        if (-not $window) { continue }
+        $used = if ($null -ne $limit.percent_precise) { $limit.percent_precise } else { $limit.percent }
+        if ($null -eq $used -or $used -is [string] -or $used -is [bool] -or -not ($used -is [ValueType]) -or
+            [double]::IsNaN([double]$used) -or [double]::IsInfinity([double]$used) -or [double]$used -lt 0 -or [double]$used -gt 100) { continue }
+        $reset = [DateTimeOffset]::MinValue
+        if ($null -ne $limit.resets_at -and ([string]$limit.resets_at -notmatch '(Z|[+-]\d\d:\d\d)$' -or
+            -not [DateTimeOffset]::TryParse([string]$limit.resets_at,[System.Globalization.CultureInfo]::InvariantCulture,[System.Globalization.DateTimeStyles]::None,[ref]$reset))) { continue }
+        $key = 'model_' + ($name.ToLowerInvariant() -replace '[^a-z0-9]+', '_') + '_' + $window
+        if ($keys.ContainsKey($key)) { continue }
+        $keys[$key] = $true
+        [pscustomobject]@{
+            key=$key; label="$name $window"; scoped=$true
+            remainingPercent=$(if ($null -eq $limit.resets_at -or $reset -gt $Now) { 100.0 - [double]$used } else { $null })
+            resetsAt=$(if ($null -ne $limit.resets_at) { $reset.ToUniversalTime().ToString('o') } else { '' })
+        }
+    }
 }
 
 function ConvertFrom-UtpClaudeControlUsageJson {
@@ -293,6 +355,7 @@ function ConvertFrom-UtpClaudeControlUsageJson {
         }
     }
     if ($items.Count -eq 0) { throw 'no_quotas' }
+    $items += @(ConvertFrom-UtpClaudeModelLimits -Limits $payload.rate_limits.limits -Now $now)
     [pscustomobject]@{
         source='claude-code-control';lastCheckedAt=$now.ToString('o');lastSuccessAt=$now.ToString('o')
         lastError='';errorCode='';available=@($items | Where-Object { $null -ne $_.remainingPercent }).Count -gt 0;items=@($items)
@@ -332,7 +395,8 @@ function Get-UtpClaudeCachedItems {
     if (-not [DateTimeOffset]::TryParse([string]$Snapshot.lastSuccessAt,[ref]$observed) -or
         $observed -gt $Now -or ($Now-$observed).TotalMinutes -gt 10) { return }
     foreach($item in @($Snapshot.items)) {
-        if ($item.key -notin @('five_hour','seven_day')) { continue }
+        $scoped = [string]$item.key -match '^model_[a-z0-9_]{1,60}$' -and [string]$item.label -match '^[A-Za-z0-9][A-Za-z0-9 .-]{0,23} (5h|weekly)$'
+        if ($item.key -notin @('five_hour','seven_day') -and -not $scoped) { continue }
         $value=$item.remainingPercent
         if ($null -ne $value -and ($value -is [bool] -or $value -is [string] -or $value -isnot [ValueType] -or
             [double]::IsNaN([double]$value) -or [double]::IsInfinity([double]$value) -or [double]$value -lt 0 -or [double]$value -gt 100)) { continue }
@@ -341,6 +405,7 @@ function Get-UtpClaudeCachedItems {
             if (-not [DateTimeOffset]::TryParse([string]$item.resetsAt,[ref]$reset)) { continue }
             if ($reset -le $Now) { $value=$null }
         }
+        if ($scoped) { [pscustomobject]@{key=$item.key;label=[string]$item.label;scoped=$true;remainingPercent=$value;resetsAt=[string]$item.resetsAt}; continue }
         [pscustomobject]@{key=$item.key;label=$(if($item.key -eq 'five_hour'){'5h'}else{'weekly'});remainingPercent=$value;resetsAt=[string]$item.resetsAt}
     }
 }

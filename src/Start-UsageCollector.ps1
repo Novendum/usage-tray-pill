@@ -38,6 +38,7 @@ $worker={
     $schedule=Read-UtpCollectorSchedule -Path $schedulePath -CredentialRevision $credentialRevision -Snapshot $snapshot
     $next=$schedule.Next;$failures=$schedule.Failures
     $revisionAt=[datetime]::MinValue
+    $accountsToken='';$accountsDone=''
     try {
         while(-not $Stop.Requested) {
             $file=Get-Item -LiteralPath $script:DataPath -ErrorAction SilentlyContinue
@@ -51,12 +52,19 @@ $worker={
                     $requests=Get-Content -LiteralPath $requestsPath -Raw|ConvertFrom-Json
                     $requestVersion=$file.LastWriteTimeUtc.Ticks
                     $token=[string]$requests.$Source
+                    if($Source -eq 'claude'){$accountsToken=[string]$requests.claudeAccounts}
                     if($token -and $token -ne $lastToken){$manual=$true;$lastToken=$token}
                 } catch {}
             }
             $enabled=Test-ProviderEnabled -Source $Source -Settings $script:State.settings
             if($Source -eq 'codex' -and $manual){$enabled=$true}
             if(-not $enabled) {Start-Sleep -Milliseconds 500;continue}
+            # The Accounts tab asks for every kept Claude login once; this worker asks them one after another.
+            if($Source -eq 'claude' -and $accountsToken -and $accountsToken -ne $accountsDone){
+                $accountsDone=$accountsToken
+                $answered='';try{$answered=[string](Get-Content -LiteralPath (Join-Path $DataDirectory 'claude-accounts-usage.json') -Raw|ConvertFrom-Json).requestToken}catch{}
+                if($answered -ne $accountsToken){try{Update-ClaudeAccountsUsage -RequestToken $accountsToken}catch{}}
+            }
             # Claude's check reads Claude Desktop's settings: every two seconds is quick enough for an account switch.
             if($Source -ne 'claude' -or ((Get-Date)-$revisionAt).TotalSeconds -ge 2){
                 $revisionAt=Get-Date

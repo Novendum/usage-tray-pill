@@ -146,7 +146,7 @@ if (-not ($RefreshLiveOnce -or $RefreshAntigravityOnce -or $RefreshOpenCodeGoOnc
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
 $script:AppName = "Usage Tray Pill"
-$script:AppVersion = "0.1.0-rc.18"
+$script:AppVersion = "0.1.0-rc.19"
 $script:DataDir = Join-Path $env:APPDATA "UsageTrayPill"
 $script:DataPath = Join-Path $script:DataDir "data.json"
 $script:CodexUsagePath = Join-Path $script:DataDir "codex-usage.json"
@@ -167,6 +167,9 @@ $script:ClaudeSignInProcess = $null
 $script:ClaudeSignInPrompted = $false
 # Set when a sign-in window closed: UTP reports the first Claude answer after that moment.
 $script:ClaudeSignInResultSince = $null
+# The Accounts tab's latest request to ask every kept Claude login, and when it was made.
+$script:ClaudeAccountsRequest = $null
+$script:ClaudeAccountsRequestedAt = $null
 $script:ClaudeSignInDirectory = ''
 $script:ClaudeSignInExpected = ''
 $script:TrayIconSignature = ""
@@ -340,7 +343,7 @@ function Get-BadgeLabelWidth {
 }
 
 function Get-BadgeContentWidth {
-    param([object[]]$Items)
+    param([object[]]$Items, [string]$Prefix = '')
 
     # The single pill shows at most three limits, and a model group's name once.
     $allItems = @($Items)
@@ -351,7 +354,9 @@ function Get-BadgeContentWidth {
         if ($index -gt 0) {
             $width += $script:BadgeItemGap
         }
-        $width += (Get-BadgeLabelWidth -Text (Get-BadgeFamilyLabel -Item $visibleItems[$index] -PreviousFamily $previousFamily))
+        $label = Get-BadgeFamilyLabel -Item $visibleItems[$index] -PreviousFamily $previousFamily
+        if ($index -eq 0 -and $Prefix) { $label = "$Prefix $label" }
+        $width += (Get-BadgeLabelWidth -Text $label)
         $previousFamily = [string]$visibleItems[$index].Family
         $width += $script:BadgeLabelValueGap + $script:BadgeValueWidth
     }
@@ -413,6 +418,8 @@ function New-DefaultState {
             taskbarBadgeResetCountdown = $false
             taskbarBadgeResetCountdownWeekly = $false
             taskbarBadgeHiddenWindows = @()
+            taskbarBadgeShownWindows = @()
+            claudeAccountNames = [pscustomobject]@{}
             openCodeGoKeySource = "auto"
             notifyLowAllowance = $false
             notifyLowThreshold = 10
@@ -498,6 +505,8 @@ function Normalize-State {
     Ensure-Property -Target $State.settings -Name "taskbarBadgeResetCountdown" -Value $false
     Ensure-Property -Target $State.settings -Name "taskbarBadgeResetCountdownWeekly" -Value $false
     Ensure-Property -Target $State.settings -Name "taskbarBadgeHiddenWindows" -Value @()
+    Ensure-Property -Target $State.settings -Name "taskbarBadgeShownWindows" -Value @()
+    Ensure-Property -Target $State.settings -Name "claudeAccountNames" -Value ([pscustomobject]@{})
     Ensure-Property -Target $State.settings -Name "openCodeGoKeySource" -Value "auto"
     Ensure-Property -Target $State.settings -Name "notifyLowAllowance" -Value $false
     Ensure-Property -Target $State.settings -Name "notifyLowThreshold" -Value 10
@@ -546,6 +555,17 @@ function Normalize-State {
         $State.settings.PSObject.Properties.Remove('taskbarBadgeCodexFiveHour')
     }
     $State.settings.taskbarBadgeHiddenWindows = @($hiddenWindows)
+    # Optional limits the user turned on, such as a model's own weekly limit; those are off by default.
+    $State.settings.taskbarBadgeShownWindows = @(As-Array $State.settings.taskbarBadgeShownWindows | Where-Object { $_ -is [string] -and $_ -match '^(codex|claude|antigravity|opencodego|qwen)\|[^|]{1,40}$' } | Select-Object -Unique)
+    # Names the user gave Claude accounts in the Accounts tab, by account identifier.
+    $accountNames = [pscustomobject]@{}
+    if ($State.settings.claudeAccountNames -is [pscustomobject]) {
+        foreach ($property in @($State.settings.claudeAccountNames.PSObject.Properties)) {
+            $name = ConvertTo-ClaudeAccountName ([string]$property.Value)
+            if ($property.Name -match '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' -and $name) { $accountNames | Add-Member -NotePropertyName $property.Name -NotePropertyValue $name -Force }
+        }
+    }
+    $State.settings.claudeAccountNames = $accountNames
     if ([string]$State.settings.openCodeGoKeySource -notin @("auto", "saved")) { $State.settings.openCodeGoKeySource = "auto" }
     $State.settings.notifyLowAllowance = ($State.settings.notifyLowAllowance -eq $true)
     $State.settings.notifyReset = ($State.settings.notifyReset -eq $true)
@@ -1598,6 +1618,58 @@ function Get-ClaudeAccountsDirectory {
     return Join-Path $script:DataDir 'claude-accounts'
 }
 
+function Get-ClaudeKeptAccounts {
+    # The Claude logins UTP keeps, one folder per account named after it; unfinished sign-ins (pending-*) excluded.
+    $accounts = Get-ClaudeAccountsDirectory
+    return @(@(foreach ($folder in @(try { [IO.Directory]::GetDirectories($accounts) } catch { })) {
+        if ([IO.Path]::GetFileName($folder) -match '^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$') { $folder }
+    }) | Sort-Object)
+}
+
+function Get-ClaudeLoginEmail {
+    # The e-mail address of a kept login, read only to show it; UTP never writes it to its own files.
+    param([string]$ConfigDirectory)
+    try {
+        $text = [IO.File]::ReadAllText((Join-Path $ConfigDirectory '.claude.json'))
+        $start = $text.IndexOf('"oauthAccount"')
+        if ($start -lt 0) { return '' }
+        $match = [regex]::Match($text.Substring($start, [Math]::Min(8192, $text.Length - $start)), '"emailAddress"\s*:\s*"([^"\\\s]{3,254})"')
+        if ($match.Success) { return $match.Groups[1].Value }
+    }
+    catch { }
+    return ''
+}
+
+function ConvertTo-ClaudeAccountName {
+    # Short and on one line: the name also shows in the pill.
+    param([string]$Name)
+    $clean = (([string]$Name) -replace '[\|\p{C}]', ' ' -replace '\s+', ' ').Trim()
+    if ($clean.Length -gt 24) { $clean = $clean.Substring(0, 24).Trim() }
+    return $clean
+}
+
+function Get-ClaudeAccountName {
+    # The name the user gave a Claude account in the Accounts tab, or ''.
+    param([string]$Account)
+    if (-not $Account -or $null -eq $script:State -or $null -eq $script:State.settings.claudeAccountNames) { return '' }
+    $property = $script:State.settings.claudeAccountNames.PSObject.Properties[$Account.ToLowerInvariant()]
+    return $(if ($null -ne $property) { [string]$property.Value } else { '' })
+}
+
+function Set-ClaudeAccountName {
+    param([string]$Account, [string]$Name)
+    $Account = $Account.ToLowerInvariant()
+    if ($Account -notmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') { return }
+    $Name = ConvertTo-ClaudeAccountName $Name
+    $names = [pscustomobject]@{}
+    foreach ($property in @($script:State.settings.claudeAccountNames.PSObject.Properties)) {
+        if ($property.Name -ne $Account) { $names | Add-Member -NotePropertyName $property.Name -NotePropertyValue $property.Value }
+    }
+    if ($Name) { $names | Add-Member -NotePropertyName $Account -NotePropertyValue $Name }
+    $script:State.settings.claudeAccountNames = $names
+    Save-State
+}
+
 function Get-ClaudeUsageLogin {
     # Which Claude CLI login answers for the account Claude Desktop uses: the login UTP keeps for that account,
     # whenever there is one. Claude Desktop's own sessions write their account into the CLI's shared .claude.json,
@@ -1609,9 +1681,7 @@ function Get-ClaudeUsageLogin {
     $accounts = Get-ClaudeAccountsDirectory
     $directory = Join-Path $accounts $desktop
     if ((Get-ClaudeLoginAccountUuid -ConfigDirectory $directory) -eq $desktop) { return [pscustomobject]@{ Account = $desktop; ConfigDirectory = $directory; Missing = $false } }
-    $kept = @(foreach ($folder in @(try { [IO.Directory]::GetDirectories($accounts) } catch { })) {
-        if ([IO.Path]::GetFileName($folder) -match '^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$') { $folder }
-    })
+    $kept = @(Get-ClaudeKeptAccounts)
     if ($desktop -eq $own -and $kept.Count -eq 0) { return [pscustomobject]@{ Account = $own; ConfigDirectory = ''; Missing = $false } }
     return [pscustomobject]@{ Account = $desktop; ConfigDirectory = ''; Missing = $true }
 }
@@ -1683,7 +1753,7 @@ function Get-ClaudeUsageSnapshot {
             }
             $five=@($controlItems)|Where-Object key -eq 'five_hour'|Select-Object -First 1 -Wait
             $week=@($controlItems)|Where-Object key -eq 'seven_day'|Select-Object -First 1 -Wait
-            $usage=[pscustomobject]@{source='claude-code-control';lastCheckedAt=$control.lastCheckedAt;lastError=$control.lastError;errorCode=$control.errorCode;lastSuccessAt=$control.lastSuccessAt;stale=[bool]$control.stale;available=[bool]$control.available;fiveHourRemainingPercent=$five.remainingPercent;fiveHourResetsAt=$five.resetsAt;sevenDayRemainingPercent=$week.remainingPercent;sevenDayResetsAt=$week.resetsAt;limits=@($controlItems);modelName='';version=''}
+            $usage=[pscustomobject]@{source='claude-code-control';lastCheckedAt=$control.lastCheckedAt;lastError=$control.lastError;errorCode=$control.errorCode;lastSuccessAt=$control.lastSuccessAt;stale=[bool]$control.stale;available=[bool]$control.available;fiveHourRemainingPercent=$five.remainingPercent;fiveHourResetsAt=$five.resetsAt;sevenDayRemainingPercent=$week.remainingPercent;sevenDayResetsAt=$week.resetsAt;limits=@($controlItems);modelName='';version='';accountUuid=[string]$control.accountUuid}
         }catch{$usage=$null;$control=$null}
         # The collector asks for the account Claude Desktop uses; right after a switch the file still holds the previous one.
         if ($null -ne $usage -and -not [string]::IsNullOrWhiteSpace([string]$control.accountUuid)) {
@@ -1940,19 +2010,22 @@ function Get-TaskbarBadgeData {
     $data.PrimaryColor = $items[0].Color
     $data.SecondaryPrefix = $(if ($null -ne $second) { $second.Label } else { "" })
     $data.SecondaryText = $(if ($null -ne $second) { $second.Text } else { "" })
-    $data.Width = [Math]::Max($script:BadgeMinimumWidth, $script:BadgeHorizontalChrome + (Get-BadgeContentWidth -Items $items))
+    $data.Width = [Math]::Max($script:BadgeMinimumWidth, $script:BadgeHorizontalChrome + (Get-BadgeContentWidth -Items $items -Prefix ([string]$data.AccountName)))
     return $data
 }
 
 function Get-TaskbarBadgeShownItems {
     param([string]$Source, [object[]]$Items)
 
-    # Limits the user took out in the Pill tab stay out of the pill, tightest mode and alerts.
-    # A provider never ends up empty: when every window is hidden, all of them show.
+    # Limits the user took out in the Pill tab stay out of the pill, tightest mode and alerts. Optional
+    # limits, such as a model's own weekly limit, stay out until the user turns them on there.
+    # A provider never ends up empty: when every window is hidden, all regular ones show.
     $hidden = @(if ($null -ne $script:State) { As-Array $script:State.settings.taskbarBadgeHiddenWindows })
-    if ($hidden.Count -eq 0) { return @($Items) }
-    $shown = @($Items | Where-Object { $_.Label -ne 'cache' -and "$Source|$($_.Label)" -notin $hidden })
-    if ($shown.Count -eq 0) { return @($Items) }
+    $turnedOn = @(if ($null -ne $script:State) { As-Array $script:State.settings.taskbarBadgeShownWindows })
+    $hasOptional = @($Items | Where-Object { [bool]$_.Optional }).Count -gt 0
+    if ($hidden.Count -eq 0 -and -not $hasOptional) { return @($Items) }
+    $shown = @($Items | Where-Object { $_.Label -ne 'cache' -and $(if ([bool]$_.Optional) { "$Source|$($_.Label)" -in $turnedOn } else { "$Source|$($_.Label)" -notin $hidden }) })
+    if ($shown.Count -eq 0) { return @($Items | Where-Object { -not [bool]$_.Optional }) }
     return @($shown) + @($Items | Where-Object { $_.Label -eq 'cache' })
 }
 
@@ -2087,8 +2160,23 @@ function Get-TaskbarBadgeProviderData {
                 Color = $(if ($null -ne $remaining -and -not [bool]$usage.stale) { Get-PercentColor -Percent $remaining } else { $neutralColor })
             }
         }
+        # A model's own limit, such as Fable's share of the weekly limit: optional, off until turned on in the Pill tab.
+        if ($null -ne $usage) {
+            foreach ($limit in @($usage.limits | Where-Object { [bool]$_.scoped })) {
+                $remaining = $limit.remainingPercent
+                $items += [pscustomobject]@{
+                    Label = [string]$limit.label
+                    Optional = $true
+                    ResetsAt = $(if ($null -ne $remaining) { [string]$limit.resetsAt } else { "" })
+                    Text = $(if ($null -ne $remaining) { (Format-RemainingPercent $remaining) } else { "--" })
+                    Color = $(if ($null -ne $remaining -and -not [bool]$usage.stale) { Get-PercentColor -Percent $remaining } else { $neutralColor })
+                }
+            }
+        }
 
         $cached=[bool]$usage.stale -and @($items|Where-Object {$_.Text -ne '--'}).Count -gt 0
+        # A name the user gave the account in use (Accounts tab) leads the Claude side; never an e-mail address.
+        $accountName = if ($null -ne $usage -and [string]$usage.source -eq 'claude-code-control') { Get-ClaudeAccountName -Account ([string]$usage.accountUuid) } else { '' }
         if($cached){$items += [pscustomobject]@{Label='cache';Text='';Color=$neutralColor}}
         $status=if($cached){'Cached '+(Get-DateOrNull $usage.lastSuccessAt).ToString('HH:mm')}elseif(@($items|Where-Object {$_.Text -ne '--'}).Count -gt 0){'Remaining allowance'}elseif([bool]$usage.pending){if([string]$usage.source -eq 'claude-code-control'){'Switching accounts'}else{'Waiting for Claude Desktop'}}elseif(-not $script:State.settings.claudeControlEnabled){'Waiting for statusline data'}elseif($usage.errorCode -in @('auth_required','unsupported_auth_context','setup_required')){'CLI sign-in / setup required'}elseif((Get-ProviderRetrySeconds ([string]$usage.errorCode) 1) -lt 0){'Collection paused; check Details'}else{'Usage unavailable; retrying'}
         return [pscustomobject]@{
@@ -2096,6 +2184,7 @@ function Get-TaskbarBadgeProviderData {
             StatusText = $status
             Source = "claude"
             SourceText = ""
+            AccountName = $accountName
             PrimaryPrefix = $items[0].Label
             PrimaryText = $items[0].Text
             PrimaryColor = $items[0].Color
@@ -2103,7 +2192,7 @@ function Get-TaskbarBadgeProviderData {
             SecondaryText = $items[1].Text
             SecondaryColor = $neutralColor
             Items = @($items)
-            Width = [Math]::Max($script:BadgeMinimumWidth, $script:BadgeHorizontalChrome + (Get-BadgeContentWidth -Items $items))
+            Width = [Math]::Max($script:BadgeMinimumWidth, $script:BadgeHorizontalChrome + (Get-BadgeContentWidth -Items $items -Prefix $accountName))
         }
     }
 
@@ -2244,9 +2333,12 @@ function Get-TaskbarBadgeSegment {
     $marks = @($data.Items | Where-Object { $_.Label -eq 'cache' })
     if ($Detail -eq "tightest" -and $windows.Count -gt 1) {
         # The most restrictive known window decides how long the provider stays usable.
-        # Ties keep the first (shortest) window; unknown values never win.
+        # Ties keep the first (shortest) window; unknown values never win. A model's own limit (optional)
+        # only stops that model, so it decides only when nothing else is shown.
         $tightest = $null
-        foreach ($window in $windows) {
+        $candidates = @($windows | Where-Object { -not [bool]$_.Optional })
+        if ($candidates.Count -eq 0) { $candidates = $windows }
+        foreach ($window in $candidates) {
             $percent = Get-BadgeItemPercent $window
             if ($null -ne $percent -and ($null -eq $tightest -or $percent -lt (Get-BadgeItemPercent $tightest))) { $tightest = $window }
         }
@@ -2263,6 +2355,8 @@ function Get-TaskbarBadgeSegment {
         $previousFamily = [string]$item.Family
         [pscustomobject]@{ Label = (Get-BadgeCompactLabel $label); Text = [string]$item.Text; Color = $item.Color; Countdown = $countdown }
     })
+    # The name the user gave the Claude account in use leads the segment: "Work 5h 43% wk 90%".
+    if ([string]$data.AccountName -and $items.Count -gt 0) { $items[0].Label = "$($data.AccountName) $($items[0].Label)" }
     return [pscustomobject]@{ Source = $Source; Items = $items; Cached = [bool]$data.Cached; Attention = (Get-ProviderAttention -Source $Source) }
 }
 
@@ -2377,6 +2471,7 @@ function Get-TaskbarBadgeSingleLayout {
         $item = $items[$index]
         $label = Get-BadgeFamilyLabel -Item $item -PreviousFamily $previousFamily
         $previousFamily = [string]$item.Family
+        if ($index -eq 0 -and [string]$Data.AccountName) { $label = "$($Data.AccountName) $label" }
         if ($index -gt 0) { $x += $script:BadgeItemGap }
         $labelWidth = Get-BadgeLabelWidth -Text $label
         $parts += [pscustomobject]@{ Kind = 'label'; Text = $label; X = $x; Width = $labelWidth; Color = $null }
@@ -3471,6 +3566,7 @@ function Set-BadgeRowContent {
             $item = $items[$index]
             $label = Get-BadgeFamilyLabel -Item $item -PreviousFamily $previousFamily
             $previousFamily = [string]$item.Family
+            if ($index -eq 0 -and [string]$Data.AccountName) { $label = "$($Data.AccountName) $label" }
             if ($index -gt 0) {
                 $x += $itemGap
             }
@@ -3947,12 +4043,17 @@ function Set-TaskbarBadgePreference {
         # The provider's current windows get exactly the state the Pill tab shows; choices for windows
         # the provider does not report right now (another plan) are kept. The last shown window stays.
         $windowSource = $Window.Split('|')[0]
-        $current = @((Get-TaskbarBadgeData -Source $windowSource -AllWindows).Items | Where-Object { $_.Label -ne 'cache' } | ForEach-Object { "$windowSource|$($_.Label)" })
+        $all = @((Get-TaskbarBadgeData -Source $windowSource -AllWindows).Items | Where-Object { $_.Label -ne 'cache' })
+        $current = @($all | ForEach-Object { "$windowSource|$($_.Label)" })
+        # Optional limits (off by default) are remembered as turned on, the others as taken out.
+        $optional = @($all | Where-Object { [bool]$_.Optional } | ForEach-Object { "$windowSource|$($_.Label)" })
         $shown = @((Get-TaskbarBadgeData -Source $windowSource).Items | Where-Object { $_.Label -ne 'cache' } | ForEach-Object { "$windowSource|$($_.Label)" })
         $shown = @(if ($WindowShown -eq "on") { @($shown) + $Window } else { $shown | Where-Object { $_ -ne $Window } })
         if ($shown.Count -gt 0) {
             $kept = @(As-Array $settings.taskbarBadgeHiddenWindows | Where-Object { $_ -notin $current -and $_ -ne $Window })
-            $settings.taskbarBadgeHiddenWindows = @(@($kept) + @($current | Where-Object { $_ -notin $shown }) + @(if ($WindowShown -eq "off" -and $Window -notin $current) { $Window }))
+            $settings.taskbarBadgeHiddenWindows = @(@($kept) + @($current | Where-Object { $_ -notin $shown -and $_ -notin $optional }) + @(if ($WindowShown -eq "off" -and $Window -notin $current) { $Window }))
+            $keptOn = @(As-Array $settings.taskbarBadgeShownWindows | Where-Object { $_ -notin $current -and $_ -ne $Window })
+            $settings.taskbarBadgeShownWindows = @(@($keptOn) + @($optional | Where-Object { $_ -in $shown }))
         }
     }
     Save-State
@@ -5040,139 +5141,6 @@ function Show-ResetDialog {
     return $item
 }
 
-function Show-LimitDialog {
-    param($Existing)
-
-    $isEdit = $null -ne $Existing
-    $form = New-Object System.Windows.Forms.Form
-    if (Get-Command Initialize-UtpForm -ErrorAction SilentlyContinue) { Initialize-UtpForm -Form $form }
-    $form.Text = $(if ($isEdit) { "Edit limit" } else { "Add limit" })
-    $form.StartPosition = "CenterScreen"
-    $form.FormBorderStyle = "FixedDialog"
-    $form.MaximizeBox = $false
-    $form.MinimizeBox = $false
-    $form.ClientSize = New-Object System.Drawing.Size 480, 340
-
-    $nameLabel = New-Object System.Windows.Forms.Label
-    $nameLabel.Text = "Name"
-    $nameLabel.Location = New-Object System.Drawing.Point 16, 18
-    $nameLabel.AutoSize = $true
-    $form.Controls.Add($nameLabel)
-
-    $nameBox = New-Object System.Windows.Forms.TextBox
-    $nameBox.Location = New-Object System.Drawing.Point 136, 14
-    $nameBox.Size = New-Object System.Drawing.Size 320, 24
-    $nameBox.Text = $(if ($isEdit) { [string]$Existing.name } else { "GPT/Codex limit" })
-    $form.Controls.Add($nameBox)
-
-    $allowanceLabel = New-Object System.Windows.Forms.Label
-    $allowanceLabel.Text = "Allowance"
-    $allowanceLabel.Location = New-Object System.Drawing.Point 16, 57
-    $allowanceLabel.AutoSize = $true
-    $form.Controls.Add($allowanceLabel)
-
-    $allowanceBox = New-Object System.Windows.Forms.TextBox
-    $allowanceBox.Location = New-Object System.Drawing.Point 136, 53
-    $allowanceBox.Size = New-Object System.Drawing.Size 320, 24
-    $allowanceBox.Text = $(if ($isEdit) { [string]$Existing.allowance } else { "" })
-    $form.Controls.Add($allowanceBox)
-
-    $remainingLabel = New-Object System.Windows.Forms.Label
-    $remainingLabel.Text = "Status/remaining"
-    $remainingLabel.Location = New-Object System.Drawing.Point 16, 96
-    $remainingLabel.AutoSize = $true
-    $form.Controls.Add($remainingLabel)
-
-    $remainingBox = New-Object System.Windows.Forms.TextBox
-    $remainingBox.Location = New-Object System.Drawing.Point 136, 92
-    $remainingBox.Size = New-Object System.Drawing.Size 320, 24
-    $remainingBox.Text = $(if ($isEdit) { [string]$Existing.remaining } else { "" })
-    $form.Controls.Add($remainingBox)
-
-    $resetCheck = New-Object System.Windows.Forms.CheckBox
-    $resetCheck.Text = "Has reset date"
-    $resetCheck.Location = New-Object System.Drawing.Point 136, 130
-    $resetCheck.AutoSize = $true
-    $form.Controls.Add($resetCheck)
-
-    $datePicker = New-Object System.Windows.Forms.DateTimePicker
-    $datePicker.Format = [System.Windows.Forms.DateTimePickerFormat]::Custom
-    $datePicker.CustomFormat = "dd-MM-yyyy HH:mm"
-    $datePicker.ShowUpDown = $true
-    $datePicker.Location = New-Object System.Drawing.Point 136, 160
-    $datePicker.Size = New-Object System.Drawing.Size 190, 24
-    $form.Controls.Add($datePicker)
-
-    $existingDate = $null
-    if ($isEdit) {
-        $existingDate = Get-DateOrNull ([string]$Existing.resetAt)
-    }
-    if ($null -eq $existingDate) {
-        $existingDate = (Get-Date).AddHours(3)
-        $resetCheck.Checked = $false
-    }
-    else {
-        $resetCheck.Checked = $true
-    }
-    $datePicker.Value = $existingDate
-    $datePicker.Enabled = $resetCheck.Checked
-    $resetCheck.Add_CheckedChanged({
-        $datePicker.Enabled = $resetCheck.Checked
-    })
-
-    $notesLabel = New-Object System.Windows.Forms.Label
-    $notesLabel.Text = "Notes"
-    $notesLabel.Location = New-Object System.Drawing.Point 16, 202
-    $notesLabel.AutoSize = $true
-    $form.Controls.Add($notesLabel)
-
-    $notesBox = New-Object System.Windows.Forms.TextBox
-    $notesBox.Location = New-Object System.Drawing.Point 136, 198
-    $notesBox.Size = New-Object System.Drawing.Size 320, 76
-    $notesBox.Multiline = $true
-    $notesBox.ScrollBars = "Vertical"
-    $notesBox.Text = $(if ($isEdit) { [string]$Existing.notes } else { "" })
-    $form.Controls.Add($notesBox)
-
-    $saveButton = New-Object System.Windows.Forms.Button
-    $saveButton.Text = "Save"
-    $saveButton.Location = New-Object System.Drawing.Point 288, 294
-    $saveButton.Size = New-Object System.Drawing.Size 80, 28
-    $saveButton.DialogResult = [System.Windows.Forms.DialogResult]::OK
-    $form.AcceptButton = $saveButton
-    $form.Controls.Add($saveButton)
-
-    $cancelButton = New-Object System.Windows.Forms.Button
-    $cancelButton.Text = "Cancel"
-    $cancelButton.Location = New-Object System.Drawing.Point 376, 294
-    $cancelButton.Size = New-Object System.Drawing.Size 80, 28
-    $cancelButton.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
-    $form.CancelButton = $cancelButton
-    $form.Controls.Add($cancelButton)
-
-    $result = $form.ShowDialog()
-    if ($result -ne [System.Windows.Forms.DialogResult]::OK) {
-        $form.Dispose()
-        return $null
-    }
-
-    $item = [pscustomobject]@{
-        id = $(if ($isEdit) { [string]$Existing.id } else { New-Id })
-        name = $nameBox.Text.Trim()
-        allowance = $allowanceBox.Text.Trim()
-        remaining = $remainingBox.Text.Trim()
-        resetAt = $(if ($resetCheck.Checked) { Format-DateForStorage $datePicker.Value } else { "" })
-        notes = $notesBox.Text.Trim()
-    }
-
-    if ([string]::IsNullOrWhiteSpace($item.name)) {
-        $item.name = "Limit"
-    }
-
-    $form.Dispose()
-    return $item
-}
-
 function Replace-ItemById {
     param(
         [array]$Items,
@@ -5554,6 +5522,165 @@ function Get-SelectedTag {
     return $List.SelectedItems[0].Tag
 }
 
+function Get-ClaudeAccountsUsagePath { return Join-Path $script:DataDir 'claude-accounts-usage.json' }
+
+function Read-ClaudeAccountsUsage {
+    try { return Get-Content -LiteralPath (Get-ClaudeAccountsUsagePath) -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop } catch { return $null }
+}
+
+function Request-ClaudeAccountsRefresh {
+    # Every kept Claude login is asked only when the Accounts tab opens or Refresh is chosen, never on a timer.
+    # Opening the tab again within three minutes reuses the last answers.
+    param([switch]$Force)
+    if ($null -eq $script:State -or -not [bool]$script:State.settings.claudeControlEnabled) { return $false }
+    if (@(Get-ClaudeKeptAccounts).Count -eq 0) { return $false }
+    if ($null -ne $script:ClaudeAccountsRequestedAt -and ((Get-Date) - $script:ClaudeAccountsRequestedAt).TotalSeconds -lt $(if ($Force) { 10 } else { 60 })) { return $false }
+    if (-not $Force) {
+        $finished = Get-DateOrNull ([string](Read-ClaudeAccountsUsage).finishedAt)
+        if ($null -ne $finished -and ((Get-Date) - $finished).TotalMinutes -lt 3) { return $false }
+    }
+    $path = Join-Path $script:DataDir 'refresh-requests.json'
+    $requests = $null
+    try { if (Test-Path -LiteralPath $path) { $requests = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json } } catch { }
+    if ($requests -isnot [pscustomobject]) { $requests = [pscustomobject]@{} }
+    $token = [guid]::NewGuid().ToString('N')
+    $requests | Add-Member -NotePropertyName claudeAccounts -NotePropertyValue $token -Force
+    Ensure-DataDirectory
+    Write-OpenCodeGoJsonAtomically -Path $path -Value $requests -MutexName 'UsageTrayPillRefreshRequests'
+    $script:ClaudeAccountsRequest = $token
+    $script:ClaudeAccountsRequestedAt = Get-Date
+    Start-UsageCollection
+    return $true
+}
+
+function Format-ClaudeAccountWindow {
+    # "43%, resets in 4h30m"; an unused window has no reset, a window past its reset waits for the next check.
+    param($Entry, [string]$Key)
+    $window = @(@($Entry.items) | Where-Object { $null -ne $_ -and [string]$_.key -eq $Key })[0]
+    if ($null -eq $window -or $null -eq $window.remainingPercent) { return '--' }
+    $reset = Get-DateOrNull ([string]$window.resetsAt)
+    if ($null -ne $reset -and $reset -lt (Get-Date)) { return '--' }
+    $text = Format-RemainingPercent $window.remainingPercent
+    $countdown = if ([double]$window.remainingPercent -lt 100) { Format-BadgeResetCountdown ([string]$window.resetsAt) } else { '' }
+    if ($countdown) { return "$text, resets in $countdown" }
+    return $text
+}
+
+function Format-ClaudeAccountModelLimits {
+    # A model's own limits, such as "Fable 84%".
+    param($Entry)
+    return ((@(@($Entry.items) | Where-Object { $null -ne $_ -and [bool]$_.scoped } | ForEach-Object {
+        $reset = Get-DateOrNull ([string]$_.resetsAt)
+        $value = if ($null -eq $_.remainingPercent -or ($null -ne $reset -and $reset -lt (Get-Date))) { '--' } else { Format-RemainingPercent $_.remainingPercent }
+        (([string]$_.label) -replace ' (weekly|5h)$', '') + " $value"
+    })) -join ', ')
+}
+
+function Get-ClaudeAccountStatus {
+    param($Entry, [bool]$InDesktop, [bool]$Checking)
+    $parts = @()
+    if ($InDesktop) { $parts += 'In Claude Desktop' }
+    if ($null -eq $Entry) { $parts += $(if ($Checking) { 'Checking...' } else { 'Not checked yet' }) }
+    elseif ([string]$Entry.errorCode -in $script:ClaudeSignInCodes) { $parts += 'Sign in again' }
+    else {
+        $checked = Get-DateOrNull ([string]$Entry.checkedAt)
+        $time = if ($null -ne $checked) { $checked.ToString('HH:mm') } else { '' }
+        if ($Checking) { $parts += 'Checking...' }
+        elseif ([bool]$Entry.stale) { $parts += "Could not check; values from $time" }
+        else { $parts += "Checked $time" }
+    }
+    return ($parts -join ', ')
+}
+
+function Update-ClaudeAccountsList {
+    # The Accounts tab: every Claude login UTP keeps, named by the user or by its e-mail address.
+    $controls = if ($null -ne $script:MainWindowControls) { $script:MainWindowControls.Accounts } else { $null }
+    if ($null -eq $controls -or $null -eq $controls.List -or $controls.List.IsDisposed) { return }
+    $list = $controls.List
+    $enabled = [bool]$script:State.settings.claudeControlEnabled
+    $folders = @(if ($enabled) { Get-ClaudeKeptAccounts })
+    $results = Read-ClaudeAccountsUsage
+    $byAccount = @{}
+    foreach ($entry in @($results.accounts)) { if ($null -ne $entry) { $byAccount[([string]$entry.accountUuid).ToLowerInvariant()] = $entry } }
+    $desktop = Get-ClaudeDesktopAccountUuid
+    # Still checking until the round for this request has answered for every account (or two minutes passed).
+    $checking = $null -ne $script:ClaudeAccountsRequest -and $null -ne $script:ClaudeAccountsRequestedAt -and ((Get-Date) - $script:ClaudeAccountsRequestedAt).TotalMinutes -lt 2 -and
+        ([string]$results.requestToken -ne [string]$script:ClaudeAccountsRequest -or -not [string]$results.finishedAt)
+    $list.Items.Clear()
+    $signIn = $false
+    foreach ($folder in $folders) {
+        $account = ([IO.Path]::GetFileName($folder)).ToLowerInvariant()
+        $email = Get-ClaudeLoginEmail -ConfigDirectory $folder
+        $name = Get-ClaudeAccountName -Account $account
+        $title = if ($name -and $email) { "$name ($email)" } elseif ($name) { $name } elseif ($email) { $email } else { 'Claude account' }
+        $entry = $byAccount[$account]
+        if ($null -ne $entry -and [string]$entry.errorCode -in $script:ClaudeSignInCodes) { $signIn = $true }
+        $item = New-Object System.Windows.Forms.ListViewItem $title
+        [void]$item.SubItems.Add((Format-ClaudeAccountWindow -Entry $entry -Key 'five_hour'))
+        [void]$item.SubItems.Add((Format-ClaudeAccountWindow -Entry $entry -Key 'seven_day'))
+        [void]$item.SubItems.Add((Format-ClaudeAccountModelLimits -Entry $entry))
+        [void]$item.SubItems.Add((Get-ClaudeAccountStatus -Entry $entry -InDesktop ($account -eq $desktop) -Checking $checking))
+        $item.Tag = [pscustomobject]@{ id = $account; Account = $account; Email = $email; Name = $name }
+        [void]$list.Items.Add($item)
+    }
+    $hint = 'UTP checks your accounts only when you open this tab or choose Refresh. Double-click an account to name it.'
+    if (-not $enabled) { $hint = 'Turn on Use Claude CLI quotas in Preferences to see your Claude accounts here.' }
+    elseif ($folders.Count -eq 0) { $hint = 'An account appears here once you sign in to it through UTP, after switching to it in Claude Desktop.' }
+    elseif ($checking) { $hint = 'Checking your accounts...' }
+    elseif ($signIn) { $hint = 'To sign in again, switch to that account in Claude Desktop and click the notification from UTP.' }
+    $controls.Hint.Text = $hint
+    $controls.Refresh.Enabled = $enabled -and $folders.Count -gt 0 -and -not $checking
+    $controls.Rename.Enabled = $folders.Count -gt 0
+}
+
+function Show-ClaudeAccountNameDialog {
+    # A name for a Claude account, shown in the Accounts tab and, for the account in use, in the pill.
+    param([string]$Name, [string]$Email)
+    $form = New-Object System.Windows.Forms.Form
+    if (Get-Command Initialize-UtpForm -ErrorAction SilentlyContinue) { Initialize-UtpForm -Form $form }
+    $form.Text = "Account name"
+    $form.StartPosition = "CenterScreen"
+    $form.FormBorderStyle = "FixedDialog"
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+    $form.ClientSize = New-Object System.Drawing.Size 420, 150
+
+    $intro = New-Object System.Windows.Forms.Label
+    $intro.Text = $(if ($Email) { "A short name for $Email, such as Work. It also shows in the pill while Claude Desktop uses this account. Leave it empty to show the e-mail address." } else { "A short name for this Claude account. Leave it empty to remove it." })
+    $intro.Location = New-Object System.Drawing.Point 16, 12
+    $intro.Size = New-Object System.Drawing.Size 388, 48
+    $form.Controls.Add($intro)
+
+    $nameBox = New-Object System.Windows.Forms.TextBox
+    $nameBox.Location = New-Object System.Drawing.Point 16, 66
+    $nameBox.Size = New-Object System.Drawing.Size 388, 24
+    $nameBox.MaxLength = 24
+    $nameBox.Text = $Name
+    $form.Controls.Add($nameBox)
+
+    $okButton = New-Object System.Windows.Forms.Button
+    $okButton.Text = "OK"
+    $okButton.Location = New-Object System.Drawing.Point 234, 108
+    $okButton.Size = New-Object System.Drawing.Size 80, 28
+    $okButton.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $form.AcceptButton = $okButton
+    $form.Controls.Add($okButton)
+
+    $cancelButton = New-Object System.Windows.Forms.Button
+    $cancelButton.Text = "Cancel"
+    $cancelButton.Location = New-Object System.Drawing.Point 324, 108
+    $cancelButton.Size = New-Object System.Drawing.Size 80, 28
+    $cancelButton.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $form.CancelButton = $cancelButton
+    $form.Controls.Add($cancelButton)
+
+    $result = $form.ShowDialog()
+    $value = $nameBox.Text
+    $form.Dispose()
+    if ($result -ne [System.Windows.Forms.DialogResult]::OK) { return $null }
+    return (ConvertTo-ClaudeAccountName $value)
+}
+
 function Hide-MainWindow {
     if ($null -ne $script:MainForm -and -not $script:MainForm.IsDisposed) {
         $script:MainForm.Hide()
@@ -5598,7 +5725,7 @@ function Update-MainWindow {
     $refreshLiveButton = $script:MainWindowControls.Refresh
     $liveList = $script:MainWindowControls.Live
     $resetsList = $script:MainWindowControls.Resets
-    $limitsList = $script:MainWindowControls.Limits
+    $accountsList = $script:MainWindowControls.Accounts.List
 
         if ($null -eq $form -or $form.IsDisposed) {
             return
@@ -5619,7 +5746,7 @@ function Update-MainWindow {
         $refreshLiveButton.Enabled = -not $refreshing
         $refreshLiveButton.Text = $(if ($refreshing) { "Refreshing..." } else { "Refresh now" })
         $selections = @{}
-        foreach ($list in @($liveList, $resetsList, $limitsList)) {
+        foreach ($list in @($liveList, $resetsList, $accountsList)) {
             $selections[$list.GetHashCode()] = @($list.SelectedItems | ForEach-Object { if ($null -ne $_.Tag.id) { [string]$_.Tag.id } else { $_.Text } })
             $list.BeginUpdate()
         }
@@ -5683,6 +5810,18 @@ function Update-MainWindow {
         [void]$claudeItem.SubItems.Add($claudeStatus)
         $claudeItem.Tag = $claudeUsage
         [void]$liveList.Items.Add($claudeItem)
+        # A model's own limit, such as Fable's share of the weekly limit, on a row of its own.
+        foreach ($limit in @(if ($null -ne $claudeUsage) { @($claudeUsage.limits) | Where-Object { [bool]$_.scoped } })) {
+            $item = New-Object System.Windows.Forms.ListViewItem ("Claude: $($limit.label)")
+            $isFive = [string]$limit.label -match '5h$'
+            [void]$item.SubItems.Add($(if ($isFive) { Format-RemainingPercent $limit.remainingPercent } else { '-' }))
+            [void]$item.SubItems.Add($(if ($isFive) { Format-ShortDisplayDate $limit.resetsAt } else { '-' }))
+            [void]$item.SubItems.Add($(if (-not $isFive) { Format-RemainingPercent $limit.remainingPercent } else { '-' }))
+            [void]$item.SubItems.Add($(if (-not $isFive) { Format-ShortDisplayDate $limit.resetsAt } else { '-' }))
+            [void]$item.SubItems.Add(''); [void]$item.SubItems.Add(''); [void]$item.SubItems.Add('CLI quotas, model limit')
+            $item.Tag = $limit
+            [void]$liveList.Items.Add($item)
+        }
 
         foreach($quota in @((Get-AntigravityUsageSnapshot).items)) {
             $item=New-Object System.Windows.Forms.ListViewItem ("Antigravity: $($quota.label)")
@@ -5748,23 +5887,14 @@ function Update-MainWindow {
             [void]$resetsList.Items.Add($item)
         }
 
-        $limitsList.Items.Clear()
-        foreach ($limit in $script:State.limits) {
-            $item = New-Object System.Windows.Forms.ListViewItem ([string]$limit.name)
-            [void]$item.SubItems.Add([string]$limit.allowance)
-            [void]$item.SubItems.Add([string]$limit.remaining)
-            [void]$item.SubItems.Add((Format-TimeLeft $limit.resetAt))
-            [void]$item.SubItems.Add([string]$limit.notes)
-            $item.Tag = $limit
-            [void]$limitsList.Items.Add($item)
-        }
+        Update-ClaudeAccountsList
 
         Update-UsageProviderRows
         Set-MainWindowListRows -List $liveList
         Set-MainWindowListRows -List $resetsList
-        Set-MainWindowListRows -List $limitsList
+        Set-MainWindowListRows -List $accountsList
         } finally {
-            foreach ($list in @($liveList, $resetsList, $limitsList)) {
+            foreach ($list in @($liveList, $resetsList, $accountsList)) {
                 foreach ($row in $list.Items) {
                     $key = if ($null -ne $row.Tag.id) { [string]$row.Tag.id } else { $row.Text }
                     if ($selections[$list.GetHashCode()] -contains $key) { $row.Selected = $true }
@@ -5943,6 +6073,9 @@ function Update-UsageTabLayout {
             if ($control.Columns.Count -gt 0) { $control.Columns[$control.Columns.Count - 1].Width = -2 }
         } elseif ($control.Tag -eq 'provider-rows') {
             $control.Size = New-Object System.Drawing.Size ([Math]::Max(200,$Page.ClientSize.Width - 36)),([Math]::Max(100,$Page.ClientSize.Height - 72))
+        } elseif ($control.Tag -eq 'accounts-hint') {
+            $control.Top = [Math]::Max(14, $Page.ClientSize.Height - 36)
+            $control.Width = [Math]::Max(100, $Page.ClientSize.Width - $control.Left - 14)
         } elseif ($control -is [System.Windows.Forms.Button]) {
             if ($isLive) { $control.Left = [Math]::Max(14, $Page.ClientSize.Width - $control.Width - 14) }
             else { $control.Top = [Math]::Max(14, $Page.ClientSize.Height - $control.Height - 14) }
@@ -6022,7 +6155,7 @@ function Get-QuickViewModel {
         $known = @($windows | Where-Object { $null -ne $_.Percent })
         [pscustomobject]@{
             Source = $source
-            Name = $names[$source]
+            Name = $(if ([string]$data.AccountName) { "$($names[$source]) ($($data.AccountName))" } else { $names[$source] })
             Attention = [bool]$attentionCode
             Status = $status
             Cached = [bool]$data.Cached
@@ -6531,6 +6664,9 @@ function Show-MainWindow {
         $script:MainForm.Show()
         $script:MainForm.Activate()
         Select-MainWindowTab -Name $Tab
+        # Coming back to the Accounts tab counts as opening it (the request itself limits how often).
+        $accounts = if ($null -ne $script:MainWindowControls) { $script:MainWindowControls.Accounts } else { $null }
+        if ($null -ne $accounts -and $null -ne $script:MainWindowControls.Tabs -and $script:MainWindowControls.Tabs.SelectedTab -eq $accounts.Page) { [void](Request-ClaudeAccountsRefresh); Update-ClaudeAccountsList }
         return
     }
 
@@ -6666,13 +6802,6 @@ function Show-MainWindow {
     Set-MainWindowButtonStyle -Button $quickAddResetButton
     $settingsPanel.Controls.Add($quickAddResetButton)
 
-    $quickAddLimitButton = New-Object System.Windows.Forms.Button
-    $quickAddLimitButton.Text = "+ Limit"
-    $quickAddLimitButton.Location = New-Object System.Drawing.Point 806, 32
-    $quickAddLimitButton.Size = New-Object System.Drawing.Size 88, 30
-    $quickAddLimitButton.Anchor = "Top,Right"
-    Set-MainWindowButtonStyle -Button $quickAddLimitButton
-    $settingsPanel.Controls.Add($quickAddLimitButton)
 
     $usageHint = New-Object System.Windows.Forms.Label
     $usageHint.Text = "Live provider usage updates automatically. Reset bank and limits remain available for personal tracking."
@@ -6735,6 +6864,8 @@ function Show-MainWindow {
     $tabs.Add_SelectedIndexChanged({ param($eventSource,$eventData)
         Update-TabStripFill -Tabs $eventSource
         if ($null -ne $script:MainWindowControls -and $null -ne $script:MainWindowControls.Pill -and $eventSource.SelectedTab -eq $script:MainWindowControls.Pill.Page) { Update-PillPreferencesPage }
+        # Opening Accounts asks Claude about every account once; opening it again soon reuses the answers.
+        if ($null -ne $script:MainWindowControls -and $null -ne $script:MainWindowControls.Accounts -and $eventSource.SelectedTab -eq $script:MainWindowControls.Accounts.Page) { [void](Request-ClaudeAccountsRefresh); Update-ClaudeAccountsList }
     })
 
     $liveTab = New-Object System.Windows.Forms.TabPage
@@ -6743,11 +6874,12 @@ function Show-MainWindow {
     $liveTab.UseVisualStyleBackColor = $false
     $tabs.TabPages.Add($liveTab)
 
-    $limitsTab = New-Object System.Windows.Forms.TabPage
-    $limitsTab.Text = "Limits"
-    $limitsTab.BackColor = [System.Drawing.Color]::White
-    $limitsTab.UseVisualStyleBackColor = $false
-    $tabs.TabPages.Add($limitsTab)
+    # Every Claude account UTP keeps a sign-in for. It replaced the manual Limits tab; saved limits stay in data.json.
+    $accountsTab = New-Object System.Windows.Forms.TabPage
+    $accountsTab.Text = "Accounts"
+    $accountsTab.BackColor = [System.Drawing.Color]::White
+    $accountsTab.UseVisualStyleBackColor = $false
+    $tabs.TabPages.Add($accountsTab)
 
     $resetsTab = New-Object System.Windows.Forms.TabPage
     $resetsTab.Text = "Reset bank"
@@ -6778,7 +6910,6 @@ function Show-MainWindow {
     $onlyCodexCheck.Location = New-Object System.Drawing.Point 16, 78
     $usageHint.Visible = $false
     $quickAddResetButton.Visible = $false
-    $quickAddLimitButton.Visible = $false
     $preferencesTab.Controls.Add($settingsPanel)
     $preferencesTab.Tag = $settingsPanel
     $preferencesTab.Add_Resize({ param($eventSource,$eventData) $eventSource.Tag.Width=[Math]::Max(400,$eventSource.ClientSize.Width-40) })
@@ -6866,38 +6997,40 @@ function Show-MainWindow {
     Set-MainWindowButtonStyle -Button $deleteResetButton
     $resetsTab.Controls.Add($deleteResetButton)
 
-    $limitsList = New-ListView -X 14 -Y 14 -Width 872 -Height 286
-    $limitsList.Anchor = "Top,Bottom,Left,Right"
-    [void]$limitsList.Columns.Add("Name", 170)
-    [void]$limitsList.Columns.Add("Limit", 150)
-    [void]$limitsList.Columns.Add("Status / remaining", 150)
-    [void]$limitsList.Columns.Add("Reset", 120)
-    [void]$limitsList.Columns.Add("Notes", 260)
-    $limitsTab.Controls.Add($limitsList)
+    $accountsList = New-ListView -X 14 -Y 14 -Width 872 -Height 286
+    $accountsList.Anchor = "Top,Bottom,Left,Right"
+    [void]$accountsList.Columns.Add("Account", 240)
+    [void]$accountsList.Columns.Add("5-hour", 150)
+    [void]$accountsList.Columns.Add("Weekly", 150)
+    [void]$accountsList.Columns.Add("Model limits", 120)
+    [void]$accountsList.Columns.Add("Status", 200)
+    $accountsTab.Controls.Add($accountsList)
 
-    $addLimitButton = New-Object System.Windows.Forms.Button
-    $addLimitButton.Text = "Add"
-    $addLimitButton.Location = New-Object System.Drawing.Point 14, 312
-    $addLimitButton.Size = New-Object System.Drawing.Size 90, 28
-    $addLimitButton.Anchor = "Bottom,Left"
-    Set-MainWindowButtonStyle -Button $addLimitButton
-    $limitsTab.Controls.Add($addLimitButton)
+    $refreshAccountsButton = New-Object System.Windows.Forms.Button
+    $refreshAccountsButton.Text = "Refresh"
+    $refreshAccountsButton.Location = New-Object System.Drawing.Point 14, 312
+    $refreshAccountsButton.Size = New-Object System.Drawing.Size 90, 28
+    $refreshAccountsButton.Anchor = "Bottom,Left"
+    Set-MainWindowButtonStyle -Button $refreshAccountsButton
+    $accountsTab.Controls.Add($refreshAccountsButton)
 
-    $editLimitButton = New-Object System.Windows.Forms.Button
-    $editLimitButton.Text = "Edit"
-    $editLimitButton.Location = New-Object System.Drawing.Point 112, 312
-    $editLimitButton.Size = New-Object System.Drawing.Size 90, 28
-    $editLimitButton.Anchor = "Bottom,Left"
-    Set-MainWindowButtonStyle -Button $editLimitButton
-    $limitsTab.Controls.Add($editLimitButton)
+    $renameAccountButton = New-Object System.Windows.Forms.Button
+    $renameAccountButton.Text = "Name..."
+    $renameAccountButton.Location = New-Object System.Drawing.Point 112, 312
+    $renameAccountButton.Size = New-Object System.Drawing.Size 90, 28
+    $renameAccountButton.Anchor = "Bottom,Left"
+    Set-MainWindowButtonStyle -Button $renameAccountButton
+    $accountsTab.Controls.Add($renameAccountButton)
 
-    $deleteLimitButton = New-Object System.Windows.Forms.Button
-    $deleteLimitButton.Text = "Delete"
-    $deleteLimitButton.Location = New-Object System.Drawing.Point 210, 312
-    $deleteLimitButton.Size = New-Object System.Drawing.Size 90, 28
-    $deleteLimitButton.Anchor = "Bottom,Left"
-    Set-MainWindowButtonStyle -Button $deleteLimitButton
-    $limitsTab.Controls.Add($deleteLimitButton)
+    $accountsHint = New-Object System.Windows.Forms.Label
+    $accountsHint.Location = New-Object System.Drawing.Point 214, 318
+    $accountsHint.Size = New-Object System.Drawing.Size 660, 20
+    $accountsHint.AutoEllipsis = $true
+    # Quiet like the footer: the tab strip's bold font would otherwise carry over.
+    $accountsHint.Font = New-Object System.Drawing.Font "Segoe UI", 9
+    $accountsHint.ForeColor = [System.Drawing.Color]::FromArgb(99,104,117)
+    $accountsHint.Tag = 'accounts-hint'
+    $accountsTab.Controls.Add($accountsHint)
 
     $openDataButton = New-Object System.Windows.Forms.Button
     $openDataButton.Text = "Open data"
@@ -7032,7 +7165,7 @@ function Show-MainWindow {
     $form.Controls.Add($footer)
     $hideButton.Location = New-Object System.Drawing.Point 820,716
     $exitButton.Location = New-Object System.Drawing.Point 920,716
-    $script:MainWindowControls = @{Tabs=$tabs;NotifyLow=$notifyLowCheck;NotifyReset=$notifyResetCheck;NotifyThreshold=$notifyThresholdBox;Pill=$pillControls;FullscreenHide=$fullscreenCheck;ClaudeControl=$claudeControlCheck;QwenEnabled=$qwenEnabledCheck;CodexBucket=$codexBucketBox;Rows=$usageRows;Plan=$planBox;Resets=$resetsList;Limits=$limitsList;Live=$liveList;Header=$header;Status=$liveStatusLabel;Refresh=$refreshLiveButton}
+    $script:MainWindowControls = @{Tabs=$tabs;NotifyLow=$notifyLowCheck;NotifyReset=$notifyResetCheck;NotifyThreshold=$notifyThresholdBox;Pill=$pillControls;FullscreenHide=$fullscreenCheck;ClaudeControl=$claudeControlCheck;QwenEnabled=$qwenEnabledCheck;CodexBucket=$codexBucketBox;Rows=$usageRows;Plan=$planBox;Resets=$resetsList;Accounts=[pscustomobject]@{Page=$accountsTab;List=$accountsList;Hint=$accountsHint;Refresh=$refreshAccountsButton;Rename=$renameAccountButton};Live=$liveList;Header=$header;Status=$liveStatusLabel;Refresh=$refreshLiveButton}
     $script:RefreshMainWindow = { param([switch]$SkipTray) Update-MainWindow -SkipTray:$SkipTray }
 
 
@@ -7114,50 +7247,25 @@ function Show-MainWindow {
         }
     })
 
-    $addLimitAction = {
-        $newItem = Show-LimitDialog $null
-        if ($null -ne $newItem) {
-            $script:State.limits = @($script:State.limits) + $newItem
-            Save-State
-            if ($null -ne $script:RefreshMainWindow) { & $script:RefreshMainWindow }
-        }
-    }
-
-    $addLimitButton.Add_Click($addLimitAction)
-    $quickAddLimitButton.Add_Click($addLimitAction)
-
-    $editLimitAction = {
-        $selected = Get-SelectedTag $script:MainWindowControls.Limits
-        if ($null -eq $selected) {
-            Show-Message "Select a limit first."
-            return
-        }
-
-        $updated = Show-LimitDialog $selected
-        if ($null -ne $updated) {
-            $script:State.limits = @(Replace-ItemById -Items $script:State.limits -Id ([string]$selected.id) -NewItem $updated)
-            Save-State
-            if ($null -ne $script:RefreshMainWindow) { & $script:RefreshMainWindow }
-        }
-    }
-
-    $editLimitButton.Add_Click($editLimitAction)
-    $limitsList.Add_DoubleClick($editLimitAction)
-
-    $deleteLimitButton.Add_Click({
-        $selected = Get-SelectedTag $script:MainWindowControls.Limits
-        if ($null -eq $selected) {
-            Show-Message "Select a limit first."
-            return
-        }
-
-        $answer = [System.Windows.Forms.MessageBox]::Show("Delete this limit?", $script:AppName, [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
-        if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) {
-            $script:State.limits = @(Remove-ItemById -Items $script:State.limits -Id ([string]$selected.id))
-            Save-State
-            if ($null -ne $script:RefreshMainWindow) { & $script:RefreshMainWindow }
-        }
+    $refreshAccountsButton.Add_Click({
+        [void](Request-ClaudeAccountsRefresh -Force)
+        Update-ClaudeAccountsList
     })
+
+    $renameAccountAction = {
+        $selected = Get-SelectedTag $script:MainWindowControls.Accounts.List
+        if ($null -eq $selected) {
+            Show-Message "Select an account first."
+            return
+        }
+        $name = Show-ClaudeAccountNameDialog -Name ([string]$selected.Name) -Email ([string]$selected.Email)
+        if ($null -ne $name) {
+            Set-ClaudeAccountName -Account ([string]$selected.Account) -Name $name
+            if ($null -ne $script:RefreshMainWindow) { & $script:RefreshMainWindow }
+        }
+    }
+    $renameAccountButton.Add_Click($renameAccountAction)
+    $accountsList.Add_DoubleClick($renameAccountAction)
 
     $openDataButton.Add_Click({
         Ensure-DataDirectory
@@ -7198,7 +7306,7 @@ function Show-MainWindow {
         $script:PillPageFilled = $false
     })
 
-    foreach ($page in @($liveTab, $limitsTab, $resetsTab, $detailsTab)) {
+    foreach ($page in @($liveTab, $accountsTab, $resetsTab, $detailsTab)) {
         foreach ($control in $page.Controls) { $control.Anchor = 'Top,Left' }
         $page.Add_Resize({ param($eventSource, $eventData) Update-UsageTabLayout -Page $eventSource })
         Update-UsageTabLayout -Page $page
@@ -7305,21 +7413,6 @@ function New-TrayMenu {
         }
     })
     [void]$moreMenu.DropDownItems.Add($addResetItem)
-    $addLimitItem = New-TrayMenuItem -Text "Add limit..."
-    $addLimitItem.Add_Click({
-        $newItem = Show-LimitDialog $null
-        if ($null -ne $newItem) {
-            $script:State.limits = @($script:State.limits) + $newItem
-            Save-State
-            Refresh-Tray
-            if ($null -ne $script:MainForm -and -not $script:MainForm.IsDisposed -and $script:MainForm.Visible) {
-                $script:MainForm.Dispose()
-                $script:MainForm = $null
-                Show-MainWindow
-            }
-        }
-    })
-    [void]$moreMenu.DropDownItems.Add($addLimitItem)
     $claudeKeeperItem = New-TrayMenuItem -Text "Keep Claude active"
     $claudeKeeperItem.CheckOnClick = $true
     $claudeKeeperItem.Checked = [bool]$script:State.settings.keepClaudeCodeAlive

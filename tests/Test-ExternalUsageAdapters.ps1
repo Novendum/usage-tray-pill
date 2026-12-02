@@ -69,6 +69,13 @@ Assert-ExternalTest ($noContext.errorCode -eq 'unsupported_auth_context' -and -n
 Assert-ExternalRejected { ConvertFrom-UtpClaudeControlUsageJson -Json ($claudeFixture.Replace('12.345','101')) } 'Invalid Claude utilization must be rejected.'
 Assert-ExternalRejected { ConvertFrom-UtpClaudeControlUsageJson -Json ($claudeFixture.Replace('"behaviors":null','"behaviors":{}')) } 'Unexpected transcript scan output must be rejected.'
 Assert-ExternalRejected { ConvertFrom-UtpClaudeControlUsageJson -Json ($claudeFixture.Replace('"total_cost_usd":0','"total_cost_usd":0.001')) } 'Unexpected Claude session costs must be rejected.'
+# A model's own limit (observed shape: rate_limits.limits[] with a model scope); malformed entries are skipped, never fatal.
+$scopedLimits = ',"limits":[{"kind":"session","group":"session","percent":12,"resets_at":"2099-01-01T10:00:00Z","scope":null},{"kind":"weekly_scoped","group":"weekly","percent":9,"percent_precise":8.9,"resets_at":"2099-01-07T10:00:00Z","scope":{"model":{"id":"","display_name":"Fable"}}},{"kind":"weekly_scoped","group":"weekly","percent":5,"resets_at":"2099-01-07T10:00:00Z","scope":{"model":{"display_name":"Bad|Name"}}},{"kind":"weekly_scoped","group":"weekly","percent":150,"resets_at":"2099-01-07T10:00:00Z","scope":{"model":{"display_name":"Over"}}},{"kind":"monthly_scoped","group":"monthly","percent":5,"resets_at":"2099-01-07T10:00:00Z","scope":{"model":{"display_name":"Later"}}},{"kind":"weekly_scoped","group":"weekly","percent":5,"resets_at":"bad-date","scope":{"model":{"display_name":"Broken"}}}]'
+$scoped = ConvertFrom-UtpClaudeControlUsageJson -Json ($claudeFixture.Replace('"resets_at":"2099-01-07T10:00:00Z"}}','"resets_at":"2099-01-07T10:00:00Z"}' + $scopedLimits + '}'))
+$fable = @($scoped.items | Where-Object { [bool]$_.scoped })
+Assert-ExternalTest ($scoped.items.Count -eq 3 -and $fable.Count -eq 1 -and $fable[0].key -eq 'model_fable_weekly' -and $fable[0].label -eq 'Fable weekly' -and [Math]::Abs($fable[0].remainingPercent - 91.1) -lt 0.00001) 'A model''s own weekly limit must be read, and malformed ones skipped.'
+$cachedScoped = @(Get-UtpClaudeCachedItems -Snapshot ([pscustomobject]@{ source = 'claude-code-control'; lastSuccessAt = [DateTimeOffset]::UtcNow.ToString('o'); items = $scoped.items }))
+Assert-ExternalTest ((@($cachedScoped | ForEach-Object { $_.label }) -join ',') -eq '5h,weekly,Fable weekly' -and [bool](@($cachedScoped)[2].scoped)) 'A cached model limit must survive a temporary fetch failure.'
 
 # Discovery: the newest Claude Code that Claude Desktop keeps, in each of its known layouts.
 $savedAppData=$env:APPDATA;$savedLocalAppData=$env:LOCALAPPDATA

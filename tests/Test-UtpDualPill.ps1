@@ -351,4 +351,23 @@ $script:TestAntigravity = New-AntigravityTestUsage @(
     [pscustomobject]@{ key = '3p-weekly'; family = 'Other'; label = 'Other weekly'; remainingPercent = 100.0; resetsAt = '' })
 Check ((Get-SegmentText (Get-TaskbarBadgeSegment -Source antigravity -Detail all)) -eq 'Gemini 5h 100%, wk 100%') 'A fresh week must still show Gemini'
 Check ((Get-QuickViewWindowName 'Gemini 5h') -eq 'Gemini 5-hour' -and (Get-QuickViewWindowName '5h') -eq '5-hour' -and (Get-UsageWindowTitle 'Gemini 5h') -eq 'Gemini 5-hour limit' -and (Get-UsageWindowTitle 'weekly') -eq 'weekly limit') 'A model group must keep its name in the quick view and alerts'
-Write-Output 'Two-provider pill tests OK (including Antigravity model groups)'
+# Claude's model limit (Fable): off by default, turned on and off in the Pill tab, never the tightest window.
+$script:TestClaude = [pscustomobject]@{ lastCheckedAt = (Get-Date).ToString('o'); lastSuccessAt = (Get-Date).ToString('o'); lastError = ''; stale = $false; fiveHourRemainingPercent = 43; sevenDayRemainingPercent = 90; limits = @(
+    [pscustomobject]@{ key = 'five_hour'; label = '5h'; remainingPercent = 43.0; resetsAt = $soon },
+    [pscustomobject]@{ key = 'seven_day'; label = 'weekly'; remainingPercent = 90.0; resetsAt = $later },
+    [pscustomobject]@{ key = 'model_fable_weekly'; label = 'Fable weekly'; scoped = $true; remainingPercent = 12.0; resetsAt = $later }) }
+$script:State = New-TestState
+Check ((Get-SegmentText (Get-TaskbarBadgeSegment -Source claude -Detail all)) -eq '5h 43%, wk 90%') 'A model limit must stay out of the pill until it is turned on'
+Check ((@((Get-TaskbarBadgeData -Source claude -AllWindows).Items | ForEach-Object { $_.Label }) -join ',') -eq '5h,weekly,Fable weekly') 'The Pill tab and quick view must still offer the model limit'
+Set-TaskbarBadgePreference -Window 'claude|Fable weekly' -WindowShown on
+Check ((Get-SegmentText (Get-TaskbarBadgeSegment -Source claude -Detail all)) -eq '5h 43%, wk 90%, Fable wk 12%' -and (@($script:State.settings.taskbarBadgeShownWindows) -join ',') -eq 'claude|Fable weekly' -and @($script:State.settings.taskbarBadgeHiddenWindows).Count -eq 0) 'Turning the model limit on must show it and remember that'
+Check ((Get-SegmentText (Get-TaskbarBadgeSegment -Source claude -Detail tightest)) -eq '5h 43%') 'A model limit must never decide the tightest window: it only stops that model'
+Set-TaskbarBadgePreference -Window 'claude|weekly' -WindowShown off
+Check ((Get-SegmentText (Get-TaskbarBadgeSegment -Source claude -Detail all)) -eq '5h 43%, Fable wk 12%' -and (@($script:State.settings.taskbarBadgeHiddenWindows) -join ',') -eq 'claude|weekly') 'Hiding another limit must keep the model limit on'
+Set-TaskbarBadgePreference -Window 'claude|weekly' -WindowShown on
+Set-TaskbarBadgePreference -Window 'claude|Fable weekly' -WindowShown off
+Check ((Get-SegmentText (Get-TaskbarBadgeSegment -Source claude -Detail all)) -eq '5h 43%, wk 90%' -and @($script:State.settings.taskbarBadgeShownWindows).Count -eq 0) 'Turning the model limit off must remove it again'
+$script:TestClaude.limits = @($script:TestClaude.limits | Where-Object { -not [bool]$_.scoped })
+Set-TaskbarBadgePreference -Window 'claude|Fable weekly' -WindowShown on
+Check ((Get-SegmentText (Get-TaskbarBadgeSegment -Source claude -Detail all)) -eq '5h 43%, wk 90%') 'An account without a model limit must show its plan limits as before'
+Write-Output 'Two-provider pill tests OK (including Antigravity model groups and Claude model limits)'

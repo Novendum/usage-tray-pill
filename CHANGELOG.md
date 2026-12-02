@@ -4,6 +4,17 @@ All notable changes to Usage Tray Pill will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project intends to use [Semantic Versioning](https://semver.org/spec/v2.0.0.html) after its first public release.
 
+## [0.1.0-rc.19] - 2026-12-02
+
+### Added
+
+- **Claude's Fable limit in the pill.** UTP now reads Claude's own limit for a model, such as Fable's share of the weekly limit. It is off by default: tick **Fable weekly** under **Limits in the pill** in the **Pill** tab to show it, for example `Fable wk 84%`. It never decides **Tightest window only**, because it only stops that one model. The quick view and the overview show it too.
+- **Accounts tab.** The overview's new **Accounts** tab shows the 5-hour, weekly and model limits of every Claude account UTP keeps a sign-in for, also the ones Claude Desktop does not use right now. UTP checks them one after another, only when you open the tab (at most every three minutes) or choose **Refresh**. Each account shows its e-mail address, or a name you give it with **Name...** or a double-click. That name also leads the Claude side of the pill while Claude Desktop uses the account, for example `Work 5h 57% wk 90%`.
+
+### Removed
+
+- The manual **Limits** tab and **More > Add limit...** made way for **Accounts**. Limits you saved stay in your settings file.
+
 ## [0.1.0-rc.18] - 2026-11-28
 
 ### Changed
