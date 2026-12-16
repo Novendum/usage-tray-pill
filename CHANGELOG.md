@@ -4,6 +4,16 @@ All notable changes to Usage Tray Pill will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project intends to use [Semantic Versioning](https://semver.org/spec/v2.0.0.html) after its first public release.
 
+## [0.1.0-rc.21] - 2026-12-16
+
+### Changed
+
+- **A used-up weekly limit turns the whole row red.** In the Accounts tab, an account whose weekly limit is at 0% now shows its whole row in red with white text, because that account cannot be used until the weekly reset. A selected red row turns darker red. Other limits still colour only their own cell: a used-up 5-hour limit comes back within five hours, and a used-up model limit such as Fable leaves the other models free.
+
+### Fixed
+
+- Text in coloured cells now starts exactly where it starts in the other cells; it sat one pixel too far to the left.
+
 ## [0.1.0-rc.20] - 2026-12-16
 
 ### Changed
