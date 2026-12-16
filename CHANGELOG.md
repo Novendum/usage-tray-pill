@@ -4,6 +4,12 @@ All notable changes to Usage Tray Pill will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project intends to use [Semantic Versioning](https://semver.org/spec/v2.0.0.html) after its first public release.
 
+## [0.1.0-rc.20] - 2026-12-16
+
+### Changed
+
+- **Low limits stand out in the Accounts tab.** A limit that is used up (0%) turns its cell red with white text, and a limit below 10% turns it yellow with black text. Only that cell changes, also in a selected row, so you see at a glance which account and which limit is running out. A cell with several model limits follows the lowest one; a cell that shows `--` stays plain.
+
 ## [0.1.0-rc.19] - 2026-12-02
 
 ### Added
