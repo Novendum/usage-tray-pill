@@ -146,7 +146,7 @@ if (-not ($RefreshLiveOnce -or $RefreshAntigravityOnce -or $RefreshOpenCodeGoOnc
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
 $script:AppName = "Usage Tray Pill"
-$script:AppVersion = "0.1.0-rc.20"
+$script:AppVersion = "0.1.0-rc.21"
 $script:DataDir = Join-Path $env:APPDATA "UsageTrayPill"
 $script:DataPath = Join-Path $script:DataDir "data.json"
 $script:CodexUsagePath = Join-Path $script:DataDir "codex-usage.json"
@@ -5210,14 +5210,19 @@ function New-ListView {
     $list.Add_DrawItem({ param($eventSource, $eventData) $eventData.DrawDefault = $true })
     $list.Add_DrawSubItem({
         param($eventSource, $eventData)
-        if ($eventData.ColumnIndex -eq 0 -or [string]$eventData.SubItem.Tag -ne 'alert') { $eventData.DrawDefault = $true; return }
+        if ([string]$eventData.SubItem.Tag -ne 'alert') { $eventData.DrawDefault = $true; return }
         # A warning cell keeps its own colours, also in a selected row; 1 px stays free above, below and to the right.
         $bounds = $eventData.Bounds
-        $brush = New-Object System.Drawing.SolidBrush $eventData.SubItem.BackColor
-        try { $eventData.Graphics.FillRectangle($brush, $bounds.Left, ($bounds.Top + 1), [Math]::Max(0, $bounds.Width - 1), [Math]::Max(0, $bounds.Height - 2)) }
+        # The first cell covers only its own column, even where its bounds span the row.
+        $width = if ($eventData.ColumnIndex -eq 0) { [Math]::Min($bounds.Width, $eventSource.Columns[0].Width) } else { $bounds.Width }
+        $back = $eventData.SubItem.BackColor
+        # A row that is red as a whole turns darker red while selected, so the selection still shows.
+        if ($eventData.Item.Selected -and [string]$eventData.Item.SubItems[0].Tag -eq 'alert') { $back = [System.Drawing.Color]::FromArgb(140, 26, 38) }
+        $brush = New-Object System.Drawing.SolidBrush $back
+        try { $eventData.Graphics.FillRectangle($brush, $bounds.Left, ($bounds.Top + 1), [Math]::Max(0, $width - 1), [Math]::Max(0, $bounds.Height - 2)) }
         finally { $brush.Dispose() }
         # Text starts where the native cells start theirs.
-        $textRect = New-Object System.Drawing.Rectangle ($bounds.Left + 1), $bounds.Top, ([Math]::Max(0, $bounds.Width - 4)), $bounds.Height
+        $textRect = New-Object System.Drawing.Rectangle ($bounds.Left + 2), $bounds.Top, ([Math]::Max(0, $width - 5)), $bounds.Height
         $flags = [System.Windows.Forms.TextFormatFlags]::Left -bor [System.Windows.Forms.TextFormatFlags]::VerticalCenter -bor [System.Windows.Forms.TextFormatFlags]::EndEllipsis -bor [System.Windows.Forms.TextFormatFlags]::SingleLine -bor [System.Windows.Forms.TextFormatFlags]::NoPrefix
         [System.Windows.Forms.TextRenderer]::DrawText($eventData.Graphics, $eventData.SubItem.Text, $eventSource.Font, $textRect, $eventData.SubItem.ForeColor, $flags)
     })
@@ -5521,11 +5526,14 @@ function Set-MainWindowListRows {
         $item.ToolTipText = (@($item.SubItems | ForEach-Object { $_.Text }) -join " | ")
         $back = if (($index % 2) -eq 0) { Get-OverviewColor "surface" } else { Get-OverviewColor "surfaceAlt" }
         $fore = Get-OverviewColor "ink"
-        $item.BackColor = $back
-        $item.ForeColor = $fore
-        if (-not $item.UseItemStyleForSubItems) {
+        if ($item.UseItemStyleForSubItems) {
+            $item.BackColor = $back
+            $item.ForeColor = $fore
+        }
+        else {
             # Rows that colour single cells still alternate; warning cells keep their own colours.
-            for ($cell = 1; $cell -lt $item.SubItems.Count; $cell++) {
+            # The first cell is the item's own colour, so a red row keeps its first cell red too.
+            for ($cell = 0; $cell -lt $item.SubItems.Count; $cell++) {
                 $subItem = $item.SubItems[$cell]
                 if ([string]$subItem.Tag -ne 'alert') { $subItem.BackColor = $back; $subItem.ForeColor = $fore }
             }
@@ -5639,7 +5647,7 @@ function Get-ClaudeAccountCellAlert {
 }
 
 function Set-ListCellAlert {
-    # Only this cell warns: red with white text when its limit is used up, yellow with black text below 10%.
+    # This cell warns: red with white text when its limit is used up, yellow with black text below 10%.
     param($SubItem, [string]$Level)
     if ($Level -eq 'empty') { $SubItem.BackColor = [System.Drawing.Color]::FromArgb(196, 45, 57); $SubItem.ForeColor = [System.Drawing.Color]::White }
     elseif ($Level -eq 'low') { $SubItem.BackColor = [System.Drawing.Color]::FromArgb(255, 204, 0); $SubItem.ForeColor = [System.Drawing.Color]::Black }
@@ -5675,11 +5683,17 @@ function Update-ClaudeAccountsList {
         [void]$item.SubItems.Add((Format-ClaudeAccountWindow -Entry $entry -Key 'seven_day'))
         [void]$item.SubItems.Add((Format-ClaudeAccountModelLimits -Entry $entry))
         [void]$item.SubItems.Add((Get-ClaudeAccountStatus -Entry $entry -InDesktop ($account -eq $desktop) -Checking $checking))
-        # A used-up or nearly used-up limit colours its own cell, not the row.
+        # A used-up or nearly used-up limit colours its own cell. A used-up weekly limit colours the whole row:
+        # that account cannot be used until the weekly reset.
         $item.UseItemStyleForSubItems = $false
-        Set-ListCellAlert -SubItem $item.SubItems[1] -Level (Get-ClaudeAccountCellAlert -Entry $entry -Key 'five_hour')
-        Set-ListCellAlert -SubItem $item.SubItems[2] -Level (Get-ClaudeAccountCellAlert -Entry $entry -Key 'seven_day')
-        Set-ListCellAlert -SubItem $item.SubItems[3] -Level (Get-ClaudeAccountCellAlert -Entry $entry -ModelLimits)
+        if ((Get-ClaudeAccountCellAlert -Entry $entry -Key 'seven_day') -eq 'empty') {
+            foreach ($subItem in $item.SubItems) { Set-ListCellAlert -SubItem $subItem -Level 'empty' }
+        }
+        else {
+            Set-ListCellAlert -SubItem $item.SubItems[1] -Level (Get-ClaudeAccountCellAlert -Entry $entry -Key 'five_hour')
+            Set-ListCellAlert -SubItem $item.SubItems[2] -Level (Get-ClaudeAccountCellAlert -Entry $entry -Key 'seven_day')
+            Set-ListCellAlert -SubItem $item.SubItems[3] -Level (Get-ClaudeAccountCellAlert -Entry $entry -ModelLimits)
+        }
         $item.Tag = [pscustomobject]@{ id = $account; Account = $account; Email = $email; Name = $name }
         [void]$list.Items.Add($item)
     }

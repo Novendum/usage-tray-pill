@@ -97,25 +97,47 @@ try {
     Check (-not (Request-ClaudeAccountsRefresh -Force) -and $list.Items.Count -eq 0 -and $script:MainWindowControls.Accounts.Hint.Text -like 'Turn on Use Claude CLI quotas*') 'Without the CLI source the tab must explain how to turn it on'
     $script:State.settings.claudeControlEnabled = $true
 
-    # Only the cell itself warns: red with white text when a limit is used up, yellow with black text below 10%.
+    # A used-up or nearly used-up limit colours its own cell: red with white text at 0%, yellow with black text below 10%.
     Check ((Get-LimitAlertLevel 0) -eq 'empty' -and (Get-LimitAlertLevel 0.4) -eq 'low' -and (Get-LimitAlertLevel 9.9) -eq 'low' -and (Get-LimitAlertLevel 10) -eq '' -and (Get-LimitAlertLevel $null) -eq '' -and (Get-LimitAlertLevel 'x') -eq '') 'A limit must warn as it is shown: red at 0%, yellow below 10%'
     $soon = [DateTimeOffset]::Now
-    $round = Read-ClaudeAccountsUsage
-    foreach ($entry in @($round.accounts)) {
-        if ([string]$entry.accountUuid -eq $three) {
-            $entry.items = @(
-                [pscustomobject]@{ key = 'five_hour'; label = '5h'; remainingPercent = 7.0; resetsAt = $soon.AddMinutes(40).ToString('o') },
-                [pscustomobject]@{ key = 'seven_day'; label = 'weekly'; remainingPercent = 0.0; resetsAt = $soon.AddDays(3).ToString('o') },
-                [pscustomobject]@{ key = 'model_fable_weekly'; label = 'Fable weekly'; scoped = $true; remainingPercent = 61.0; resetsAt = $soon.AddDays(3).ToString('o') },
-                [pscustomobject]@{ key = 'model_other_weekly'; label = 'Other weekly'; scoped = $true; remainingPercent = 0.0; resetsAt = $soon.AddMinutes(-5).ToString('o') })
-        }
+    $setItems = {
+        param([hashtable]$ByAccount)
+        $round = Read-ClaudeAccountsUsage
+        foreach ($entry in @($round.accounts)) { if ($ByAccount.ContainsKey([string]$entry.accountUuid)) { $entry.items = $ByAccount[[string]$entry.accountUuid] } }
+        $round | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Get-ClaudeAccountsUsagePath) -Encoding UTF8
+        Update-ClaudeAccountsList
     }
-    $round | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Get-ClaudeAccountsUsagePath) -Encoding UTF8
-    Update-ClaudeAccountsList
-    $cells = { param($row) (@(1, 2, 3 | ForEach-Object { $cell = $list.Items[$row].SubItems[$_]; if ([string]$cell.Tag -eq 'alert') { "$($cell.BackColor.R),$($cell.BackColor.G),$($cell.BackColor.B)/$($cell.ForeColor.R),$($cell.ForeColor.G),$($cell.ForeColor.B)" } else { '' } })) -join ' | ' }
-    Check ((& $cells 2) -eq '255,204,0/0,0,0 | 196,45,57/255,255,255 | ' -and $list.Items[2].SubItems[3].Text -eq 'Fable 61%, Other --') "Only the cells of used-up and nearly used-up limits may turn red or yellow: $(& $cells 2)"
-    Check ((& $cells 0) -eq ' |  | ' -and (& $cells 1) -eq ' |  | ') 'Rows without a low limit must keep their colours'
+    $cells = { param($row, [int[]]$Columns = @(1, 2, 3)) (@($Columns | ForEach-Object { $cell = $list.Items[$row].SubItems[$_]; if ([string]$cell.Tag -eq 'alert') { "$($cell.BackColor.R),$($cell.BackColor.G),$($cell.BackColor.B)/$($cell.ForeColor.R),$($cell.ForeColor.G),$($cell.ForeColor.B)" } else { '' } })) -join ' | ' }
+    & $setItems @{
+        $one = @(
+            [pscustomobject]@{ key = 'five_hour'; label = '5h'; remainingPercent = 0.0; resetsAt = $soon.AddMinutes(40).ToString('o') },
+            [pscustomobject]@{ key = 'seven_day'; label = 'weekly'; remainingPercent = 50.0; resetsAt = $soon.AddDays(3).ToString('o') })
+        $three = @(
+            [pscustomobject]@{ key = 'five_hour'; label = '5h'; remainingPercent = 7.0; resetsAt = $soon.AddMinutes(40).ToString('o') },
+            [pscustomobject]@{ key = 'seven_day'; label = 'weekly'; remainingPercent = 0.4; resetsAt = $soon.AddDays(3).ToString('o') },
+            [pscustomobject]@{ key = 'model_fable_weekly'; label = 'Fable weekly'; scoped = $true; remainingPercent = 0.0; resetsAt = $soon.AddDays(3).ToString('o') },
+            [pscustomobject]@{ key = 'model_other_weekly'; label = 'Other weekly'; scoped = $true; remainingPercent = 0.0; resetsAt = $soon.AddMinutes(-5).ToString('o') })
+    }
+    Check ((& $cells 0) -eq '196,45,57/255,255,255 |  | ' -and (& $cells 0 0, 4) -eq ' | ') "A used-up 5-hour limit must colour only its own cell: $(& $cells 0)"
+    Check ((& $cells 2) -eq '255,204,0/0,0,0 | 255,204,0/0,0,0 | 196,45,57/255,255,255' -and (& $cells 2 0, 4) -eq ' | ' -and $list.Items[2].SubItems[2].Text -like '<1%*' -and $list.Items[2].SubItems[3].Text -eq 'Fable 0%, Other --') "A nearly used-up weekly limit and a used-up model limit must colour only their own cells: $(& $cells 2)"
+    Check ((& $cells 1) -eq ' |  | ') 'Rows without a low limit must keep their colours'
     Check ($list.Items[2].SubItems[4].BackColor.ToArgb() -eq $list.Items[2].BackColor.ToArgb() -and $list.Items[1].SubItems[1].BackColor.ToArgb() -eq $list.Items[1].BackColor.ToArgb() -and $list.Items[1].BackColor.ToArgb() -ne $list.Items[2].BackColor.ToArgb()) 'The other cells must keep the alternating row colour'
+
+    # A used-up weekly limit colours the whole row: that account cannot be used until the weekly reset.
+    & $setItems @{
+        $one = @(
+            [pscustomobject]@{ key = 'five_hour'; label = '5h'; remainingPercent = 43.0; resetsAt = $soon.AddMinutes(40).ToString('o') },
+            [pscustomobject]@{ key = 'seven_day'; label = 'weekly'; remainingPercent = 0.0; resetsAt = $soon.AddMinutes(-5).ToString('o') })
+        $three = @(
+            [pscustomobject]@{ key = 'five_hour'; label = '5h'; remainingPercent = 7.0; resetsAt = $soon.AddMinutes(40).ToString('o') },
+            [pscustomobject]@{ key = 'seven_day'; label = 'weekly'; remainingPercent = 0.0; resetsAt = $soon.AddDays(3).ToString('o') },
+            [pscustomobject]@{ key = 'model_fable_weekly'; label = 'Fable weekly'; scoped = $true; remainingPercent = 61.0; resetsAt = $soon.AddDays(3).ToString('o') })
+    }
+    $redRow = (@(0..4 | ForEach-Object { '196,45,57/255,255,255' })) -join ' | '
+    Check ((& $cells 2 (0..4)) -eq $redRow -and $list.Items[2].Tag.Account -eq $three) "A used-up weekly limit must colour the whole row: $(& $cells 2 (0..4))"
+    Set-MainWindowListRows -List $list
+    Check ((& $cells 2 (0..4)) -eq $redRow) 'A red row must stay red when the rows are coloured again'
+    Check ($list.Items[0].SubItems[2].Text -eq '--' -and (& $cells 0 (0..4)) -eq ' |  |  |  | ') 'A weekly limit past its reset must not colour the row'
 
     # The name of the account in use leads the Claude side of the pill and the quick view; no name, no change.
     $script:ClaudeControlUsagePath = Join-Path $root 'claude-control-usage.json'
@@ -145,7 +167,7 @@ try {
     Check ((@($normalized.settings.claudeAccountNames.PSObject.Properties | ForEach-Object { $_.Name }) -join ',') -eq $one) 'Only names for real account identifiers may stay'
     $collector = Get-Content -LiteralPath (Join-Path $sourceRoot 'Start-UsageCollector.ps1') -Raw
     Check ($collector -match "Source -eq 'claude' -and \`$accountsToken" -and $collector -match 'Update-ClaudeAccountsUsage -RequestToken \$accountsToken') 'Only the Claude collector may ask the accounts, and only on request'
-    Write-Output 'Claude account tests OK (kept logins, one round per request, no addresses on disk, tab rows, warning cells, refresh rules, name in the pill)'
+    Write-Output 'Claude account tests OK (kept logins, one round per request, no addresses on disk, tab rows, warning cells, red rows, refresh rules, name in the pill)'
 }
 finally {
     $resolved = [IO.Path]::GetFullPath($root)
