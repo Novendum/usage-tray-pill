@@ -96,6 +96,34 @@ try {
     Remove-Item -LiteralPath $cliFixture -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+# CLI 1.6 leaves the reset time out for a window nobody has used yet; before, it sent the Unix epoch.
+$noResetFixture = $unusedFixture.Replace(',"reset_time":"1970-01-01T00:00:00Z"', '')
+Assert-ExternalTest ($noResetFixture -ne $unusedFixture -and $noResetFixture -notmatch '1970') 'The fixture without reset times must differ from the epoch fixture.'
+$noResetItems = @{}
+foreach ($item in @((ConvertFrom-UtpAntigravityUsageJson -Json $noResetFixture).items)) { $noResetItems[$item.key] = $item }
+Assert-ExternalTest ($noResetItems['3p-weekly'].remainingPercent -eq 100 -and $noResetItems['3p-weekly'].resetsAt -eq '') 'An unused Antigravity window without a reset time must show as full.'
+Assert-ExternalTest ($null -eq $noResetItems['3p-5h'].remainingPercent) 'A used Antigravity window without a reset time must stay unknown.'
+
+# An API key or token in the Windows variables must not reach the usage read; the variables themselves stay.
+$credentialNames = @('ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','CLAUDE_CODE_OAUTH_TOKEN')
+$savedCredentials = @{}
+foreach ($name in $credentialNames) { $savedCredentials[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
+try {
+    foreach ($name in $credentialNames) { [Environment]::SetEnvironmentVariable($name, $null, 'Process') }
+    Assert-ExternalTest ($null -eq (New-UtpClaudeUsageEnvironment)) 'Without keys or a kept login the usage read needs no overrides.'
+    foreach ($name in $credentialNames) { [Environment]::SetEnvironmentVariable($name, 'synthetic', 'Process') }
+    $claudeEnvironment = New-UtpClaudeUsageEnvironment -ConfigDirectory 'C:\synthetic-login'
+    foreach ($name in $credentialNames) {
+        Assert-ExternalTest ($claudeEnvironment[$name] -ceq '') "$name must be empty for the Claude usage read."
+        Assert-ExternalTest ([Environment]::GetEnvironmentVariable($name, 'Process') -ceq 'synthetic') "$name must stay as it was for UTP itself."
+    }
+    Assert-ExternalTest ($claudeEnvironment['CLAUDE_CONFIG_DIR'] -ceq 'C:\synthetic-login') 'The kept login must still answer for the account.'
+    $childRead = Invoke-UtpExternalUsageCommand -FilePath (Join-Path $PSHOME 'powershell.exe') -Arguments @('-NoProfile','-Command','[Console]::Out.Write(([string]$env:ANTHROPIC_API_KEY).Length)') -EnvironmentOverrides $claudeEnvironment
+    Assert-ExternalTest ($childRead.Output.Trim() -eq '0') 'The key must not reach the Claude CLI process.'
+} finally {
+    foreach ($name in $credentialNames) { [Environment]::SetEnvironmentVariable($name, $savedCredentials[$name], 'Process') }
+}
+
 # A malformed Claude quota response can recover; unsafe activity must stay paused.
 $originalClaudeResolver=${function:Resolve-UtpClaudeUsageCli}
 $originalCommandRunner=${function:Invoke-UtpExternalUsageCommand}

@@ -24,6 +24,6 @@ try {
     Check ($env:AGY_CLI_DISABLE_AUTO_UPDATE -ceq 'false') 'AGY overrides must never change the caller environment'
     $script:Calls=@()
     [void](Get-UtpClaudeControlUsage)
-    foreach($call in $script:Calls){Check ($null -eq $call.Environment) 'The AGY flag must not be applied to Claude reads'}
+    foreach($call in $script:Calls){Check ($null -eq $call.Environment -or -not $call.Environment.Contains('AGY_CLI_DISABLE_AUTO_UPDATE')) 'The AGY flag must not be applied to Claude reads'}
     Write-Output 'AGY per-read updater suppression tests OK'
 } finally {$env:AGY_CLI_DISABLE_AUTO_UPDATE=$original}

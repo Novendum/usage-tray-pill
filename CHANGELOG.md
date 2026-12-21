@@ -4,6 +4,13 @@ All notable changes to Usage Tray Pill will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project intends to use [Semantic Versioning](https://semver.org/spec/v2.0.0.html) after its first public release.
 
+## [0.1.0-rc.22] - 2026-12-21
+
+### Fixed
+
+- **Claude usage works with an API key in Windows.** With an `ANTHROPIC_API_KEY` in your Windows variables, Claude Code used that key instead of your sign-in. A key has no plan limits, so UTP kept asking you to sign in, also right after you did. UTP now reads your usage without the key. The variable itself stays as it is.
+- **Antigravity's limits are back with Antigravity CLI 1.6.** That version leaves out the reset time of a limit you have not used yet, and UTP then showed no limits at all.
+
 ## [0.1.0-rc.21] - 2026-12-16
 
 ### Changed

@@ -180,8 +180,10 @@ function ConvertFrom-UtpAntigravityUsageJson {
                 -not ($fraction -is [ValueType]) -or [double]::IsNaN([double]$fraction) -or
                 [double]::IsInfinity([double]$fraction) -or [double]$fraction -lt 0 -or [double]$fraction -gt 1)) { throw 'invalid_fraction' }
             $reset = [DateTimeOffset]::MinValue
-            if ([string]$bucket.reset_time -notmatch '(Z|[+-]\d\d:\d\d)$' -or
-                -not [DateTimeOffset]::TryParse([string]$bucket.reset_time,[System.Globalization.CultureInfo]::InvariantCulture,[System.Globalization.DateTimeStyles]::None,[ref]$reset)) { throw 'invalid_reset' }
+            # Since CLI 1.6 a window nobody has used yet has no reset time at all; before, it was the Unix epoch.
+            $resetTime = if ([string]::IsNullOrEmpty([string]$bucket.reset_time)) { $notStarted.ToString('o') } else { [string]$bucket.reset_time }
+            if ($resetTime -notmatch '(Z|[+-]\d\d:\d\d)$' -or
+                -not [DateTimeOffset]::TryParse($resetTime,[System.Globalization.CultureInfo]::InvariantCulture,[System.Globalization.DateTimeStyles]::None,[ref]$reset)) { throw 'invalid_reset' }
             $family = if ($key -match '^gemini-') { 'Gemini' } elseif ($key -match '^3p-') { 'Other' } else { $key }
             # Only exactly full with the epoch counts as unused; any other past reset stays unknown until the next read.
             $unused = $null -ne $fraction -and [double]$fraction -eq 1 -and $reset -eq $notStarted
@@ -362,6 +364,18 @@ function ConvertFrom-UtpClaudeControlUsageJson {
     }
 }
 
+function New-UtpClaudeUsageEnvironment {
+    # An API key or token in the user's Windows variables goes before the CLI's own sign-in, and an API key has no
+    # plan limits. So the usage read runs without them; UTP only checks that they exist and leaves them as they are.
+    param([string]$ConfigDirectory = '')
+    $environment = @{}
+    foreach ($name in @('ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','CLAUDE_CODE_OAUTH_TOKEN')) {
+        if (Test-Path -LiteralPath "Env:$name") { $environment[$name] = '' }
+    }
+    if ($ConfigDirectory) { $environment['CLAUDE_CONFIG_DIR'] = $ConfigDirectory }
+    return $(if ($environment.Count -gt 0) { $environment } else { $null })
+}
+
 function Get-UtpClaudeControlUsage {
     # Explicit opt-in source, off by default. Verified after sign-in on CLI 2.1.286:
     # quota windows available, zero user messages/model cost, and behaviors=null.
@@ -375,7 +389,7 @@ function Get-UtpClaudeControlUsage {
         if ($versionResult.ExitCode -ne 0 -or -not $match.Success -or [version]$match.Groups[1].Value -lt [version]'2.1.286') {
             return New-UtpExternalUsageFailure 'claude-code-control' 'setup_required' 'Claude Code 2.1.286 or newer is required for this experimental diagnostic.'
         }
-        $result = Invoke-UtpExternalUsageCommand -FilePath $path -Arguments @('-p','--input-format','stream-json','--output-format','stream-json','--verbose','--no-session-persistence','--safe-mode','--setting-sources','','--strict-mcp-config','--mcp-config','{"mcpServers":{}}','--tools','') -ClaudeUsageControl -EnvironmentOverrides $(if ($ConfigDirectory) { @{ CLAUDE_CONFIG_DIR = $ConfigDirectory } } else { $null })
+        $result = Invoke-UtpExternalUsageCommand -FilePath $path -Arguments @('-p','--input-format','stream-json','--output-format','stream-json','--verbose','--no-session-persistence','--safe-mode','--setting-sources','','--strict-mcp-config','--mcp-config','{"mcpServers":{}}','--tools','') -ClaudeUsageControl -EnvironmentOverrides (New-UtpClaudeUsageEnvironment -ConfigDirectory $ConfigDirectory)
         ConvertFrom-UtpClaudeControlUsageJson -Json $result.Output
     } catch {
         $code = if ($_.Exception.Message -in @('timeout','response_too_large','auth_required','unexpected_model_activity','unexpected_transcript_activity','interaction_required','initialization_failed','usage_request_failed','missing_usage_response')) { $_.Exception.Message } else { 'usage_response_unavailable' }
